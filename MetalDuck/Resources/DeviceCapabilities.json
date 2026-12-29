@@ -1,7 +1,22 @@
 {
   "schemaVersion": 1,
-  "lastUpdated": "2026-03-25",
+  "lastUpdated": "2026-12-29",
   "entries": [
+    {
+      "chipPattern": "Apple M1",
+      "frameInterpolation": {
+        "supported": ["360p", "720p"],
+        "unsupported": ["1080p", "1440p"],
+        "recommended": "720p"
+      },
+      "superResolution": {
+        "maxInputLabel": "960×960",
+        "supportedInputs": ["360p (640×360)", "540p (960×540)"],
+        "unsupportedInputs": ["720p (1280×720)", "1080p (1920×1080)"]
+      },
+      "reportCount": 2,
+      "notes": "Confirmed via MetalDuck diagnostics (macOS 26.3, 26.5.1)"
+    },
     {
       "chipPattern": "Apple M1 Pro",
       "frameInterpolation": {
@@ -16,6 +31,186 @@
       },
       "reportCount": 1,
       "notes": "Confirmed via MetalDuck diagnostics (macOS 26.4)"
+    },
+    {
+      "chipPattern": "Apple M1 Max",
+      "frameInterpolation": {
+        "supported": ["360p", "720p"],
+        "unsupported": ["1080p", "1440p"],
+        "recommended": "720p"
+      },
+      "superResolution": {
+        "maxInputLabel": "960×960",
+        "supportedInputs": ["360p (640×360)", "540p (960×540)"],
+        "unsupportedInputs": ["720p (1280×720)", "1080p (1920×1080)"]
+      },
+      "reportCount": 1,
+      "notes": "Confirmed via MetalDuck diagnostics (macOS 26.4)"
+    },
+    {
+      "chipPattern": "Apple M2 Pro",
+      "frameInterpolation": {
+        "supported": ["360p", "720p"],
+        "unsupported": ["1080p", "1440p"],
+        "recommended": "720p"
+      },
+      "superResolution": {
+        "maxInputLabel": "960×960",
+        "supportedInputs": ["360p (640×360)", "540p (960×540)"],
+        "unsupportedInputs": ["720p (1280×720)", "1080p (1920×1080)"]
+      },
+      "reportCount": 1,
+      "notes": "Confirmed via MetalDuck diagnostics (macOS 26.4)"
+    },
+    {
+      "chipPattern": "Apple M2 Max",
+      "frameInterpolation": {
+        "supported": ["360p", "720p"],
+        "unsupported": ["1080p", "1440p"],
+        "recommended": "720p"
+      },
+      "superResolution": {
+        "maxInputLabel": "960×960",
+        "supportedInputs": ["360p (640×360)", "540p (960×540)"],
+        "unsupportedInputs": ["720p (1280×720)", "1080p (1920×1080)"]
+      },
+      "reportCount": 1,
+      "notes": "Confirmed via MetalDuck diagnostics (macOS 26.5)"
+    },
+    {
+      "chipPattern": "Apple M3",
+      "frameInterpolation": {
+        "supported": ["360p", "720p"],
+        "unsupported": ["1080p", "1440p"],
+        "recommended": "720p"
+      },
+      "superResolution": {
+        "maxInputLabel": "960×960",
+        "supportedInputs": ["360p (640×360)", "540p (960×540)"],
+        "unsupportedInputs": ["720p (1280×720)", "1080p (1920×1080)"]
+      },
+      "reportCount": 2,
+      "notes": "Confirmed via MetalDuck diagnostics (macOS 26.3.1)"
+    },
+    {
+      "chipPattern": "Apple M3 Pro",
+      "frameInterpolation": {
+        "supported": ["360p", "720p"],
+        "unsupported": ["1080p", "1440p"],
+        "recommended": "720p"
+      },
+      "superResolution": {
+        "maxInputLabel": "960×960",
+        "supportedInputs": ["360p (640×360)", "540p (960×540)"],
+        "unsupportedInputs": ["720p (1280×720)", "1080p (1920×1080)"]
+      },
+      "reportCount": 1,
+      "notes": "Confirmed via MetalDuck diagnostics (macOS 26.4)"
+    },
+    {
+      "chipPattern": "Apple M3 Max",
+      "frameInterpolation": {
+        "supported": ["360p", "720p"],
+        "unsupported": ["1080p", "1440p"],
+        "recommended": "720p"
+      },
+      "superResolution": {
+        "maxInputLabel": "960×960",
+        "supportedInputs": ["360p (640×360)", "540p (960×540)"],
+        "unsupportedInputs": ["720p (1280×720)", "1080p (1920×1080)"]
+      },
+      "reportCount": 1,
+      "notes": "Confirmed via MetalDuck diagnostics (macOS 26.4)"
+    },
+    {
+      "chipPattern": "Apple M4",
+      "frameInterpolation": {
+        "supported": ["360p", "720p"],
+        "unsupported": ["1080p", "1440p"],
+        "recommended": "720p"
+      },
+      "superResolution": {
+        "maxInputLabel": "960×960",
+        "supportedInputs": ["360p (640×360)", "540p (960×540)"],
+        "unsupportedInputs": ["720p (1280×720)", "1080p (1920×1080)"]
+      },
+      "reportCount": 10,
+      "notes": "Confirmed via MetalDuck diagnostics: macOS 26.3.1–26.5.1 (8 reports) caps at 720p FI / 960×960 SR; macOS 27.0–27.2 (2 reports) supports 1080p FI / 1280×1280 SR (macOS 27 uses live OS limits)"
+    },
+    {
+      "chipPattern": "Apple M4 Pro",
+      "frameInterpolation": {
+        "supported": ["360p", "720p"],
+        "unsupported": ["1080p", "1440p"],
+        "recommended": "720p"
+      },
+      "superResolution": {
+        "maxInputLabel": "960×960",
+        "supportedInputs": ["360p (640×360)", "540p (960×540)"],
+        "unsupportedInputs": ["720p (1280×720)", "1080p (1920×1080)"]
+      },
+      "reportCount": 5,
+      "notes": "Confirmed via MetalDuck diagnostics: macOS 26.3–26.5 (4 reports) caps at 720p FI / 960×960 SR; macOS 27.0 (1 report) supports 1080p FI / 1280×1280 SR (macOS 27 uses live OS limits)"
+    },
+    {
+      "chipPattern": "Apple M4 Max",
+      "frameInterpolation": {
+        "supported": ["360p", "720p"],
+        "unsupported": ["1080p", "1440p"],
+        "recommended": "720p"
+      },
+      "superResolution": {
+        "maxInputLabel": "960×960",
+        "supportedInputs": ["360p (640×360)", "540p (960×540)"],
+        "unsupportedInputs": ["720p (1280×720)", "1080p (1920×1080)"]
+      },
+      "reportCount": 2,
+      "notes": "Confirmed via MetalDuck diagnostics (macOS 26.3.1, 26.4)"
+    },
+    {
+      "chipPattern": "Apple M5",
+      "frameInterpolation": {
+        "supported": ["360p", "720p"],
+        "unsupported": ["1080p", "1440p"],
+        "recommended": "720p"
+      },
+      "superResolution": {
+        "maxInputLabel": "960×960",
+        "supportedInputs": ["360p (640×360)", "540p (960×540)"],
+        "unsupportedInputs": ["720p (1280×720)", "1080p (1920×1080)"]
+      },
+      "reportCount": 3,
+      "notes": "Confirmed via MetalDuck diagnostics (macOS 26.4.1, 26.5.2)"
+    },
+    {
+      "chipPattern": "Apple M5 Pro",
+      "frameInterpolation": {
+        "supported": ["360p", "720p"],
+        "unsupported": ["1080p", "1440p"],
+        "recommended": "720p"
+      },
+      "superResolution": {
+        "maxInputLabel": "960×960",
+        "supportedInputs": ["360p (640×360)", "540p (960×540)"],
+        "unsupportedInputs": ["720p (1280×720)", "1080p (1920×1080)"]
+      },
+      "reportCount": 2,
+      "notes": "Confirmed via MetalDuck diagnostics (macOS 26.3, 26.4)"
+    },
+    {
+      "chipPattern": "Apple A18 Pro",
+      "frameInterpolation": {
+        "supported": ["360p", "720p"],
+        "unsupported": ["1080p", "1440p"],
+        "recommended": "720p"
+      },
+      "superResolution": {
+        "maxInputLabel": "960×960",
+        "supportedInputs": ["360p (640×360)", "540p (960×540)"],
+        "unsupportedInputs": ["720p (1280×720)", "1080p (1920×1080)"]
+      },
+      "reportCount": 1,
+      "notes": "Confirmed via MetalDuck diagnostics (macOS 26.5.2)"
     }
   ]
 }

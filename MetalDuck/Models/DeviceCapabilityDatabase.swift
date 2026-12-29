@@ -54,13 +54,13 @@ enum ResolutionSupport {
 struct DeviceCapabilityDatabase {
     static let shared = DeviceCapabilityDatabase()
 
-    private let entries: [DeviceEntry]
+    let entries: [DeviceEntry]
     let currentChip: String
 
-    init() {
-        currentChip = MTLCreateSystemDefaultDevice()?.name ?? "Unknown"
+    init(bundle: Bundle = .main, currentChip: String? = nil) {
+        self.currentChip = currentChip ?? MTLCreateSystemDefaultDevice()?.name ?? "Unknown"
 
-        guard let url = Bundle.main.url(forResource: "DeviceCapabilities", withExtension: "json"),
+        guard let url = bundle.url(forResource: "DeviceCapabilities", withExtension: "json"),
               let data = try? Data(contentsOf: url),
               let db = try? JSONDecoder().decode(DatabaseFile.self, from: data) else {
             entries = []
