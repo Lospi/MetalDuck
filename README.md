@@ -4,12 +4,14 @@ A macOS menu-bar app that captures any game window or display via **ScreenCaptur
 
 ## Features
 
-- **Frame interpolation** — doubles (or triples/quadruples) the frame rate of any window using Apple's VideoToolbox neural interpolation model
-- **Transparent overlay** — borderless, click-through window rendered with `AVSampleBufferDisplayLayer` so the game remains fully interactive underneath
-- **Auto-fallback** — if a chosen processing resolution is unsupported on the current device, MetalDuck automatically steps down to the next lower resolution
-- **Device diagnostics** — built-in diagnostics runner that tests model capabilities on your specific chip and generates a markdown report for GitHub issues
-- **Menu bar app** — lives in the menu bar; no Dock icon, no interference with your workflow
-- **Content picker** — uses `SCContentSharingPicker` to visually select any window or display
+- **Frame interpolation** — doubles (or triples/quadruples) the frame rate of any window using Apple's VideoToolbox neural interpolation model, with optional **2× spatial upscale** interpolation mode where supported
+- **Automatic capture FPS** — optionally adapts capture rate to the source window's frame rate instead of a fixed FPS cap
+- **Transparent overlay** — borderless, click-through window rendered with `AVSampleBufferVideoRenderer.Receiver` + `AVSampleBufferRenderSynchronizer` on macOS 27 (and `AVSampleBufferDisplayLayer` + `CMTimebase` on macOS 26) so the game remains fully interactive underneath
+- **Auto-fallback & throughput step-down** — queries OS processing limits on macOS 27, falls back on unsupported resolutions, and automatically steps down processing resolution for the current session if median interpolation time falls behind the capture interval
+- **Debug HUD & render metrics** — optional on-screen HUD displaying live FPS, processing resolution, and `AVVideoPerformanceMetrics` (dropped frames, deadline delay, optimized compositing %, corrupted frames)
+- **Persistent preferences** — saves capture, interpolation, and HUD settings across launches
+- **Device diagnostics** — built-in diagnostics runner that tests model capabilities on your chip, checks screen recording availability, and generates a markdown report for GitHub issues
+- **Menu bar app & content picker** — lives in the menu bar with no Dock icon and uses `SCContentSharingPicker` to visually select any window or display
 
 ## Requirements
 
@@ -18,7 +20,7 @@ A macOS menu-bar app that captures any game window or display via **ScreenCaptur
 | macOS | 26.0 |
 | Xcode | 27.0 (builds against the macOS 27 SDK) |
 
-> Frame interpolation uses `VTLowLatencyFrameInterpolation`, available on Apple Silicon. On macOS 27 the app asks the OS for its processing limits before starting the model; on macOS 26 it falls back to a lower resolution at runtime. On an M1 Pro, macOS 26 supported up to **720p**, while macOS 27.2 advertises and produced frames at **1080p** in a synthetic test (see `docs/validation/`).
+> Frame interpolation uses `VTLowLatencyFrameInterpolation`, available on Apple Silicon. On macOS 27 the app queries live OS processing limits before starting the model; on macOS 26 it uses the bundled compatibility database and runtime fallback. On an M1 Pro, macOS 26 supports up to **720p**, while macOS 27.2 advertises and produced frames at **1080p** in synthetic tests (see `docs/validation/`), with automatic throughput step-down protecting sustained FPS.
 
 ## Build
 
@@ -31,60 +33,65 @@ Or open `MetalDuck/MetalDuck.xcodeproj` in Xcode and press **Run**.
 
 ### Permissions
 
-On first launch MetalDuck will request **Screen Recording** permission. Grant it in **System Settings → Privacy & Security → Screen Recording**.
+On first launch MetalDuck will request **Screen Recording** permission. Grant it in **System Settings → Privacy & Security → Screen Recording**. On macOS 27, MetalDuck also respects Screen Time / device management availability reported by `SCContentSharingPicker`.
 
 ## Usage
 
 1. Launch MetalDuck — a videogame controller icon appears in the menu bar.
-2. Click the icon → **Preferences**.
-3. Select a **Capture Type** (Window or Display) and pick your target.
-4. Set **Mode** to *Frame Interpolation* and choose a **Processing Resolution** (720p is currently the most tested).
-5. Click **Start** in the menu — the overlay appears on top of your window.
-6. To stop, click the menu bar icon → **Stop**.
+2. Click the icon → **Preferences** to configure capture FPS (manual or Auto), processing mode, resolution, multiplier, and HUD visibility. Settings persist automatically across launches.
+3. Click **Start Capture** in the menu (if no target is selected yet, the content picker opens automatically) — the overlay appears on top of your window.
+4. To stop, click the menu bar icon → **Stop Capture** (or stop from the macOS menu bar sharing indicator).
 
 ### Processing Resolutions
 
-| Resolution | Dimensions | M1 Pro |
-|---|---|---|
-| 360p | 640 × 360 | Supported |
-| 720p | 1280 × 720 | Supported |
-| 1080p | 1920 × 1080 | Unsupported (auto-fallback) |
-| 1440p | 2560 × 1440 | Unsupported (auto-fallback) |
+| Resolution | Dimensions | M1 Pro (macOS 26) | M1 Pro (macOS 27) |
+|---|---|---|---|
+| 360p | 640 × 360 | Supported | Supported |
+| 720p | 1280 × 720 | Supported | Supported |
+| 1080p | 1920 × 1080 | Unsupported (auto-fallback) | Advertised (auto steps down if too slow) |
+| 1440p | 2560 × 1440 | Unsupported (auto-fallback) | Skipped via OS limits |
 
-If the model fails to produce a frame within 5 seconds at the selected resolution, MetalDuck automatically falls back to the next lower resolution.
+If the model fails to produce a frame within 5 seconds at the selected resolution — or if sustained median processing time exceeds the interval between captured frames — MetalDuck automatically steps down to the next lower resolution for the session without altering your saved preference.
 
 ## Architecture
 
 ```
-SCStream
+SCStream (+ CaptureStreamDelegate)
   └─ AsyncThrowingStream<CapturedFrame>   (CaptureSession)
        └─ AppCoordinator
-            └─ RealTimeFrameInterpolation  (actor, optional)
+            └─ RealTimeFrameInterpolation  (actor, zero-copy output, optional)
                  └─ OverlayManager.enqueueBuffer()
-                      └─ AVSampleBufferDisplayLayer  (timed via CMTimebase)
+                      ├─ macOS 27: AVSampleBufferVideoRenderer.Receiver + RenderSynchronizer
+                      └─ macOS 26: AVSampleBufferDisplayLayer + CMTimebase
 ```
 
 **Key components:**
 
 | File | Role |
 |---|---|
-| `App/AppCoordinator.swift` | Central singleton — owns capture, interpolation, overlay |
+| `App/AppCoordinator.swift` | Central singleton — owns capture, interpolation, overlay, and settings |
 | `Capture/CaptureSession.swift` | `SCStream` → `AsyncThrowingStream<CapturedFrame>` |
-| `Metal/RealTimeFrameInterpolation.swift` | `VTLowLatencyFrameInterpolation` actor |
-| `Overlay/OverlayManager.swift` | Borderless `NSWindow` + `AVSampleBufferDisplayLayer` |
+| `Capture/CaptureStreamDelegate.swift` | Handles external `SCStream` stops and errors cleanly |
+| `Metal/RealTimeFrameInterpolation.swift` | `VTLowLatencyFrameInterpolation` actor (zero-copy destination buffers) |
+| `Metal/VideoProcessingCapabilities.swift` | Live macOS 27 VideoToolbox capability queries |
+| `Models/InterpolationThroughputMonitor.swift` | Detects slow interpolation windows and triggers session step-down |
+| `Overlay/OverlayManager.swift` | Borderless `NSWindow`, HUD metrics, and macOS 26/27 presentation |
+| `Overlay/ReceiverFramePresenter.swift` | macOS 27 `AVSampleBufferVideoRenderer.Receiver` presenter + bounded queue |
+| `Overlay/VideoPerformanceSummary.swift` | Formats `AVVideoPerformanceMetrics` for the debug HUD |
+| `Services/SettingsStore.swift` | `UserDefaults` persistence for capture, upscale, and HUD settings |
 | `Diagnostics/DiagnosticsRunner.swift` | Device capability tests + markdown report generator |
-| `Models/DeviceCapabilityDatabase.swift` | Community-sourced chip compatibility database |
+| `Models/DeviceCapabilityDatabase.swift` | Community-sourced chip compatibility database (`DeviceCapabilities.json`) |
 
 ## Device Diagnostics
 
 MetalDuck includes a diagnostics tool to map which processing resolutions work on your chip. Run it via **Preferences → Debug → Run Device Diagnostics**. It will:
 
-1. Detect your chip, CPU cores, RAM, and macOS version
-2. Test each `ProcessingResolution` with the VideoToolbox interpolation model
+1. Detect your chip, CPU cores, RAM, macOS version, and screen recording availability
+2. Report OS-advertised limits (macOS 27) and test each `ProcessingResolution` with the VideoToolbox interpolation model
 3. Query super-resolution scaler capabilities
 4. Generate a markdown report you can paste into a GitHub issue
 
-This helps build the community compatibility database (`Resources/DeviceCapabilities.json`).
+This helps build the community compatibility database (`Resources/DeviceCapabilities.json`, currently covering 14 Apple Silicon chips).
 
 ## Contributing Compatibility Data
 
@@ -94,5 +101,5 @@ If you run the diagnostics on a chip that isn't in the database yet, please [ope
 
 - Capture is fixed at **1920×1080** regardless of the target window size — some system APIs return incorrect dimensions for game windows.
 - SCStream's capture buffer contains ~3% black padding on the right edge; MetalDuck clips this automatically using the content-width ratio computed on the first frame.
-- Super-resolution (`VTLowLatencySuperResolutionScaler`) on M1 Pro only supports 2× upscale at inputs ≤ 960×540.
+- On macOS 26, super-resolution (`VTLowLatencySuperResolutionScaler`) is limited to 2× upscale at inputs ≤ 960×540; macOS 27 expands limits on supported hardware (e.g. up to 1280×1280 at 1.5× on M1 Pro / M4).
 - Multipliers above 2× may introduce latency or quality artifacts; 2× is recommended.
