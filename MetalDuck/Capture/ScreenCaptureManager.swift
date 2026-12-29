@@ -10,7 +10,18 @@ import CoreMedia
 import Foundation
 import ScreenCaptureKit
 
-class ScreenCaptureManager {
+/// One capture's stream lifecycle, as `AppCoordinator` uses it.
+protocol CaptureManaging: AnyObject, Sendable {
+    func startCapture(
+        filter: SCContentFilter?,
+        onActivityChange: @escaping @Sendable (Bool) -> Void
+    ) async throws -> AsyncThrowingStream<CapturedFrame, Error>
+    func stopCapture() async
+    func updateFrameRate(_ frameRate: Int) async throws
+    func updateContentFilter(_ filter: SCContentFilter) async
+}
+
+class ScreenCaptureManager: CaptureManaging {
     private var captureSession: CaptureSession?
     private let settings: CaptureSettings
 
@@ -19,7 +30,10 @@ class ScreenCaptureManager {
     }
 
     /// Starts capturing `filter`, or the target from the settings when no filter is given.
-    func startCapture(filter: SCContentFilter? = nil) async throws -> AsyncThrowingStream<CapturedFrame, Error> {
+    func startCapture(
+        filter: SCContentFilter? = nil,
+        onActivityChange: @escaping @Sendable (Bool) -> Void = { _ in }
+    ) async throws -> AsyncThrowingStream<CapturedFrame, Error> {
         guard PermissionManager.shared.isScreenRecordingAvailable else {
             throw CaptureError.screenRecordingUnavailable
         }
@@ -32,7 +46,7 @@ class ScreenCaptureManager {
         }
 
         captureSession = CaptureSession(settings: settings)
-        return try await captureSession!.startCapture(filter: filter)
+        return try await captureSession!.startCapture(filter: filter, onActivityChange: onActivityChange)
     }
 
     var isCapturing: Bool {

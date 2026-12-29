@@ -52,4 +52,46 @@ struct AppStateTests {
         #expect(!state.isCapturing)
         #expect(state.beginStarting())
     }
+
+    // MARK: - Stopping
+
+    @Test("A start is refused until the previous capture is fully torn down", .tags(.capture))
+    func stoppingBlocksStarting() {
+        let state = AppState()
+        #expect(state.beginStarting())
+        state.startCapture()
+
+        #expect(state.beginStopping())
+        #expect(state.isStopping)
+        #expect(!state.beginStarting(), "The old session is still being torn down.")
+
+        state.finishStopping()
+        #expect(!state.isStopping)
+        #expect(state.beginStarting())
+    }
+
+    @Test("A stop is refused when idle or already stopping", .tags(.capture))
+    func redundantStopsAreRefused() {
+        let state = AppState()
+        #expect(!state.beginStopping(), "Nothing to stop.")
+        #expect(!state.isStopping)
+
+        #expect(state.beginStarting())
+        state.startCapture()
+        #expect(state.beginStopping())
+        #expect(!state.beginStopping(), "A second stop must be refused while the first is in flight.")
+    }
+
+    @Test("Beginning a stop clears the running flags right away", .tags(.capture))
+    func beginStoppingClearsRunningFlags() {
+        let state = AppState()
+        #expect(state.beginStarting())
+        state.startCapture()
+        state.isUpscaling = true
+
+        #expect(state.beginStopping())
+        #expect(!state.isCapturing)
+        #expect(!state.isUpscaling)
+        #expect(!state.isOverlayVisible)
+    }
 }

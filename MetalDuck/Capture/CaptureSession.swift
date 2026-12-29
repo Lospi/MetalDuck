@@ -23,7 +23,12 @@ class CaptureSession {
         self.settings = settings
     }
 
-    func startCapture(filter: SCContentFilter? = nil) async throws -> AsyncThrowingStream<CapturedFrame, Error> {
+    /// `onActivityChange` is called on a ScreenCaptureKit queue when the captured content goes
+    /// away (false) or comes back (true).
+    func startCapture(
+        filter: SCContentFilter? = nil,
+        onActivityChange: @escaping @Sendable (Bool) -> Void = { _ in }
+    ) async throws -> AsyncThrowingStream<CapturedFrame, Error> {
         let pickedOrConfigured: SCContentFilter?
         if let filter {
             pickedOrConfigured = filter
@@ -52,7 +57,7 @@ class CaptureSession {
         let (frameStream, continuation) = AsyncThrowingStream.makeStream(of: CapturedFrame.self)
         self.continuation = continuation
 
-        let delegate = CaptureStreamDelegate(continuation: continuation)
+        let delegate = CaptureStreamDelegate(continuation: continuation, onActivityChange: onActivityChange)
         streamDelegate = delegate
         streamOutput = StreamOutput(continuation: continuation)
 
@@ -110,9 +115,18 @@ class CaptureSession {
         streamDelegate = nil
     }
 
-    enum CaptureError: Error {
+    enum CaptureError: LocalizedError {
         case invalidContentFilter
         case streamCreationFailed
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidContentFilter:
+                return "The selected window or display is no longer available."
+            case .streamCreationFailed:
+                return "Failed to create capture stream."
+            }
+        }
     }
 }
 
