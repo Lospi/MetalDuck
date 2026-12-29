@@ -33,9 +33,13 @@ struct PreferencesView: View {
                     Text("Window").tag("Window")
                 }
                 .onChange(of: targetType) { _, newValue in
+                    // Clear the picker selection with the target, or switching back would show a
+                    // selection that is no longer the capture target.
                     if newValue == "Window" {
+                        selectedDisplayID = nil
                         captureSettings.targetDisplayID = nil
                     } else {
+                        selectedWindowID = nil
                         captureSettings.targetWindowID = nil
                     }
                     loadAvailableTargets()
@@ -320,10 +324,8 @@ struct PreferencesView: View {
     }
 
     private func restartCaptureIfNeeded() {
-        guard AppCoordinator.shared.appState.isCapturing else { return }
         Task {
-            await AppCoordinator.shared.stopCapture()
-            await AppCoordinator.shared.startCapture()
+            await AppCoordinator.shared.restartCaptureIfNeeded()
         }
     }
 

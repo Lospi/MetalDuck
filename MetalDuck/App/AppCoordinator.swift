@@ -23,6 +23,7 @@ class AppCoordinator {
             if captureSettings.targetWindowID != oldValue.targetWindowID
                 || captureSettings.targetDisplayID != oldValue.targetDisplayID {
                 pickedFilter = nil
+                pendingPickedFilter = nil
             }
             settingsStore.save(captureSettings)
         }
@@ -30,20 +31,28 @@ class AppCoordinator {
     var upscaleSettings = UpscaleSettings() {
         didSet { settingsStore.save(upscaleSettings) }
     }
-    private let settingsStore = SettingsStore()
+    private let settingsStore: SettingsStore
+    private let captureManagerFactory: (CaptureSettings) -> any CaptureManaging
+    @ObservationIgnored private var errorPresenter: (String) -> Void
 
     private var videoToolboxUpscaler: VideoToolboxUpscaler?
     private(set) var overlayManager: OverlayManager?
-    private var captureManager: ScreenCaptureManager?
+    private var captureManager: (any CaptureManaging)?
     private var contentPicker: ContentPickerController?
     /// Content chosen in the system picker. Used for every start until the Preferences target changes.
     private var pickedFilter: SCContentFilter?
+    /// Content picked while a session was running, starting or stopping. Started once that settles.
+    private var pendingPickedFilter: SCContentFilter?
+    /// Set when settings that need a restart changed while a capture was still starting.
+    private var restartAfterStart = false
+    /// False while ScreenCaptureKit reports that the captured content is gone.
+    private var isStreamActive = true
     private var menuBarController: MenuBarController?
     private var captureTask: Task<Void, Never>?
     private let updaterDelegate = UpdaterDelegate()
     private var updaterController: SPUStandardUpdaterController?
 
-    private var interpolator: RealTimeFrameInterpolation?
+    private(set) var interpolator: RealTimeFrameInterpolation?
 
     private var frameCount = 0
     private var lastFPSTime = Date()
@@ -62,17 +71,44 @@ class AppCoordinator {
     private var effectiveCaptureFrameRate = 60
     private var frameRateEstimator = FrameRateEstimator(initialFrameRate: 60)
 
-    init() {
+    /// The app's coordinator, with the menu bar item, updater and menu notifications attached.
+    convenience init() {
+        self.init(
+            settingsStore: SettingsStore(),
+            overlayManager: OverlayManager(),
+            captureManagerFactory: { ScreenCaptureManager(settings: $0) },
+            errorPresenter: { _ in }
+        )
+        errorPresenter = { [weak self] message in
+            self?.menuBarController?.presentError(message)
+        }
+        setupComponents()
+        setupNotifications()
+    }
+
+    /// Only the capture pipeline, with no app-wide side effects. Tests use this directly.
+    init(
+        settingsStore: SettingsStore,
+        overlayManager: OverlayManager,
+        captureManagerFactory: @escaping (CaptureSettings) -> any CaptureManaging,
+        errorPresenter: @escaping (String) -> Void
+    ) {
+        self.settingsStore = settingsStore
+        self.captureManagerFactory = captureManagerFactory
+        self.errorPresenter = errorPresenter
+        self.overlayManager = overlayManager
         captureSettings = settingsStore.loadCaptureSettings()
         upscaleSettings = settingsStore.loadUpscaleSettings()
-        setupComponents()
-        overlayManager?.showDebugOverlay = settingsStore.showDebugHUD
-        setupNotifications()
+        overlayManager.showDebugOverlay = settingsStore.showDebugHUD
+        overlayManager.onDisplayWindowClosed = { [weak self] in
+            Task { @MainActor in
+                await self?.stopCapture()
+            }
+        }
     }
 
     private func setupComponents() {
         videoToolboxUpscaler = VideoToolboxUpscaler(settings: upscaleSettings)
-        overlayManager = OverlayManager()
         let controller = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: updaterDelegate, userDriverDelegate: nil)
         updaterController = controller
         menuBarController = MenuBarController(appState: appState, updaterController: controller)
@@ -100,23 +136,34 @@ class AppCoordinator {
         }
     }
 
+    /// Records an error and shows it to the user.
+    private func reportError(_ message: String) {
+        appState.setError(message)
+        errorPresenter(message)
+    }
+
+    private func clearError() {
+        appState.setError(nil)
+        menuBarController?.refreshErrorDisplay()
+    }
+
     func startCapture() async {
-        guard !appState.isCapturing, !appState.isStarting else { return }
+        guard !appState.isCapturing, !appState.isStarting, !appState.isStopping else { return }
 
         guard PermissionManager.shared.isScreenRecordingAvailable else {
-            appState.setError(PermissionManager.screenRecordingUnavailableMessage)
+            reportError(PermissionManager.screenRecordingUnavailableMessage)
             return
         }
 
         if !PermissionManager.shared.hasScreenRecordingPermission {
             let granted = await PermissionManager.shared.requestScreenRecordingPermission()
             if !granted {
-                appState.setError("Screen recording permission is required")
+                reportError("Screen recording permission is required")
                 return
             }
         }
 
-        appState.setError(nil)
+        clearError()
         ensureContentPicker()
 
         if let pickedFilter {
@@ -130,14 +177,18 @@ class AppCoordinator {
     }
 
     /// Starts capturing `filter`, or the Preferences target when `filter` is nil.
-    private func beginCapture(filter: SCContentFilter?) async {
+    func beginCapture(filter: SCContentFilter?) async {
         // Starting the stream suspends, so a second request could otherwise slip in before
         // `isCapturing` is set and start a second, orphaned stream.
         guard appState.beginStarting() else { return }
+        await startSession(filter: filter)
+        await handleRequestsQueuedWhileStarting()
+    }
 
+    private func startSession(filter: SCContentFilter?) async {
         guard let overlay = overlayManager else {
             appState.cancelStarting()
-            appState.setError("Overlay not initialized")
+            reportError("Overlay not initialized")
             return
         }
 
@@ -145,26 +196,41 @@ class AppCoordinator {
         await matchCaptureResolutionToWindow()
         prepareCaptureFrameRateForStart()
 
-        let manager = ScreenCaptureManager(settings: activeCaptureSettings)
+        let manager = captureManagerFactory(activeCaptureSettings)
         captureManager = manager
+        isStreamActive = true
 
         do {
-            let stream = try await manager.startCapture(filter: filter)
-            appState.setError(nil)
+            let stream = try await manager.startCapture(
+                filter: filter,
+                onActivityChange: { [weak self, weak manager] isActive in
+                    Task { @MainActor in
+                        guard let self, let manager, self.captureManager === manager else { return }
+                        self.handleStreamActivityChange(isActive)
+                    }
+                }
+            )
+            clearError()
             appState.startCapture()
 
+            lastFrameTimestamp = nil
+            didApplyContentWidthRatio = false
             interpolator = nil
             resetRuntimeFallbacks()
 
             createDisplayForCapture(overlay: overlay, usesPickedContent: filter != nil)
+            if !isStreamActive {
+                // The content went away while the stream was still starting.
+                handleStreamActivityChange(false)
+            }
 
             captureTask = Task { [weak self] in
                 await Self.runCaptureLoop(
                     stream: stream,
                     isCurrentSession: { self?.captureManager === manager },
-                    onFrame: { frame in await self?.processFrame(frame) },
+                    onFrame: { frame in await self?.processFrame(frame, session: manager) },
                     onError: { error in
-                        self?.appState.setError("Capture stream error: \(error.localizedDescription)")
+                        self?.reportError("Capture stream error: \(error.localizedDescription)")
                     },
                     onStop: { await self?.stopCapture() }
                 )
@@ -175,9 +241,56 @@ class AppCoordinator {
             }
             appState.cancelStarting()
             // The picked content may no longer exist; ask again on the next start.
-            if filter != nil { pickedFilter = nil }
-            appState.setError("Failed to start capture: \(error.localizedDescription)")
+            // Keep a newer pick that arrived while this start was in flight.
+            if filter != nil, pickedFilter === filter { pickedFilter = nil }
+            reportError("Failed to start capture: \(error.localizedDescription)")
         }
+    }
+
+    /// Acts on a pick or restart request that arrived while the start was in flight.
+    private func handleRequestsQueuedWhileStarting() async {
+        let shouldRestart = restartAfterStart
+        restartAfterStart = false
+
+        if pendingPickedFilter != nil {
+            if appState.isCapturing {
+                await stopCapture()  // Starts the pending pick once teardown finishes.
+            } else {
+                await startPendingPick()
+            }
+        } else if shouldRestart {
+            await restartCaptureIfNeeded()
+        }
+    }
+
+    private func startPendingPick() async {
+        guard let pending = pendingPickedFilter,
+              !appState.isCapturing, !appState.isStarting, !appState.isStopping
+        else { return }
+        pendingPickedFilter = nil
+        // The caller may be the old session's capture task, which is cancelled by now. An
+        // unstructured task keeps that cancellation away from the new session's start.
+        await Task { await self.beginCapture(filter: pending) }.value
+    }
+
+    /// Restarts a running capture so changed settings take effect.
+    func restartCaptureIfNeeded() async {
+        if appState.isStarting {
+            restartAfterStart = true
+            return
+        }
+        guard appState.isCapturing else { return }
+        await stopCapture()
+        await startCapture()
+    }
+
+    private func handleStreamActivityChange(_ isActive: Bool) {
+        isStreamActive = isActive
+        // While starting there is no display yet; `startSession` applies the state afterwards.
+        guard appState.isCapturing else { return }
+        overlayManager?.setContentActive(isActive)
+        appState.isOverlayVisible = isActive
+        appState.processingStatus = isActive ? "Capturing" : "Target window inactive"
     }
 
     /// Consumes a capture stream and tears down the session if the stream ends externally.
@@ -204,38 +317,50 @@ class AppCoordinator {
     }
 
     func stopCapture() async {
-        guard appState.isCapturing else { return }
+        // Claim the stop first to prevent re-entrant calls. New starts are refused until teardown ends.
+        guard appState.beginStopping() else { return }
+        await tearDownSession()
+        await startPendingPick()
+    }
 
-        // Mark as not capturing first to prevent re-entrant calls
-        appState.stopCapture()
+    /// Detaches and resets all session state before the first `await`, so nothing after a
+    /// suspension touches state that a newer session could own.
+    private func tearDownSession() async {
+        defer { appState.finishStopping() }
 
         let task = captureTask
-        captureTask = nil
-        task?.cancel()
-
         let manager = captureManager
-        captureManager = nil
-        await manager?.stopCapture()
-
-        // Stop the interpolator's VTFrameProcessor session
         let currentInterpolator = interpolator
+        captureTask = nil
+        captureManager = nil
         interpolator = nil
-        await currentInterpolator?.stop()
+        task?.cancel()
 
         overlayManager?.close()
         lastFrameTimestamp = nil
         didApplyContentWidthRatio = false
         resetRuntimeFallbacks()
         resetAutoFrameRateEstimator()
+
+        await manager?.stopCapture()
+        // Stop the interpolator's VTFrameProcessor session
+        await currentInterpolator?.stop()
     }
 
-    private func processFrame(_ frame: CapturedFrame) async {
-        guard let overlay = overlayManager else { return }
+    /// Whether `session` is still the running capture. Check after every `await` in frame
+    /// processing: the capture may have been stopped or replaced meanwhile.
+    private func isRunning(_ session: any CaptureManaging) -> Bool {
+        !Task.isCancelled && captureManager === session && appState.isCapturing
+    }
+
+    private func processFrame(_ frame: CapturedFrame, session: any CaptureManaging) async {
+        guard let overlay = overlayManager, isRunning(session) else { return }
         sourceFrameCount += 1
-        await updateAutoFrameRateIfNeeded(for: frame)
+        await updateAutoFrameRateIfNeeded(for: frame, session: session)
+        guard isRunning(session) else { return }
 
         let currentPTS = frame.presentationTimestamp
-        let prevPTS = lastFrameTimestamp ?? currentPTS
+        let prevPTS = lastFrameTimestamp
         lastFrameTimestamp = currentPTS
 
         // On first frame, set content ratio so overlay clips the black padding
@@ -264,80 +389,97 @@ class AppCoordinator {
             do {
                 let spatialUpscaleEnabled = activeSpatialUpscaleEnabled ?? upscaleSettings.spatialUpscaleEnabled
                 let processingResolution = activeProcessingResolution ?? upscaleSettings.processingResolution
-                if interpolator == nil {
+                let activeInterpolator: RealTimeFrameInterpolation
+                if let interpolator {
+                    activeInterpolator = interpolator
+                } else {
                     let width = Int32(CVPixelBufferGetWidth(frame.pixelBuffer))
                     let height = Int32(CVPixelBufferGetHeight(frame.pixelBuffer))
                     let dims = CMVideoDimensions(width: width, height: height)
                     let numBetween = spatialUpscaleEnabled ? 1 : max(1, min(3, upscaleSettings.interpolationMultiplier - 1))
                     let res = processingResolution.dimensions
-                    interpolator = try RealTimeFrameInterpolation(
+                    let newInterpolator = try RealTimeFrameInterpolation(
                         numFrames: numBetween,
                         inputDimensions: dims,
                         maxWidth: res.width,
                         maxHeight: res.height,
                         spatialUpscale: spatialUpscaleEnabled
                     )
-                    try await interpolator?.start()
+                    try await newInterpolator.start()
+                    // Not stored yet, so a stop during the start could not have ended it.
+                    guard isRunning(session) else {
+                        await newInterpolator.stop()
+                        return
+                    }
+                    interpolator = newInterpolator
+                    activeInterpolator = newInterpolator
                     throughputMonitor.reset()
                 }
                 let processingStart = ContinuousClock.now
-                if let outputs = try await interpolator?.process(
+                let outputs = try await activeInterpolator.process(
                     currentBuffer: frame.pixelBuffer,
                     currentTimestamp: currentPTS
-                ).map(\.buffer) {
-                    let processingTime = ContinuousClock.now - processingStart
-                    let isModelReady = await interpolator?.modelReady ?? false
+                ).map(\.buffer)
+                let processingTime = ContinuousClock.now - processingStart
+                let isModelReady = await activeInterpolator.modelReady
+                let didModelFail = await activeInterpolator.modelFailed
+                guard isRunning(session) else { return }
 
-                    if isModelReady {
-                        interpolatedFrameCount += spatialUpscaleEnabled ? max(0, outputs.count - 1) : outputs.count
-                        if passthroughFrameCount > 0 {
-                            if spatialUpscaleEnabled {
-                                print("   ✅ Interpolation + 2x upscale active! \(outputs.count) processed frames per input")
-                            } else {
-                                print("   ✅ Interpolation active! \(outputs.count) interpolated + 1 original per input")
-                            }
-                            passthroughFrameCount = 0
+                if isModelReady {
+                    interpolatedFrameCount += spatialUpscaleEnabled ? max(0, outputs.count - 1) : outputs.count
+                    if passthroughFrameCount > 0 {
+                        if spatialUpscaleEnabled {
+                            print("   ✅ Interpolation + 2x upscale active! \(outputs.count) processed frames per input")
+                        } else {
+                            print("   ✅ Interpolation active! \(outputs.count) interpolated + 1 original per input")
                         }
-                        let outputFrameCount = max(1, outputs.count)
-                        let totalPerInput = spatialUpscaleEnabled ? outputFrameCount : outputFrameCount + 1
-                        appState.processingStatus = (spatialUpscaleEnabled
-                            ? "Interpolating + 2x Upscale (\(totalPerInput) frames/input)"
-                            : "Interpolating (\(totalPerInput) frames/input)")
-                            + (throughputStepDownNote.map { " · \($0)" } ?? "")
+                        passthroughFrameCount = 0
+                    }
+                    let outputFrameCount = max(1, outputs.count)
+                    let totalPerInput = spatialUpscaleEnabled ? outputFrameCount : outputFrameCount + 1
+                    appState.processingStatus = (spatialUpscaleEnabled
+                        ? "Interpolating + 2x Upscale (\(totalPerInput) frames/input)"
+                        : "Interpolating (\(totalPerInput) frames/input)")
+                        + (throughputStepDownNote.map { " · \($0)" } ?? "")
 
-                        // Calculate evenly spaced offsets for smooth frame pacing
-                        let frameDuration = CMTimeGetSeconds(currentPTS) - CMTimeGetSeconds(prevPTS)
-                        let step = frameDuration / Double(totalPerInput)
+                    // Evenly spaced offsets for smooth frame pacing
+                    let offsets = FramePacing.presentationOffsets(
+                        previousPTS: prevPTS,
+                        currentPTS: currentPTS,
+                        fallbackFPS: effectiveCaptureFrameRate,
+                        totalFrames: totalPerInput
+                    )
 
-                        for (i, buffer) in outputs.enumerated() {
-                            overlay.enqueueBuffer(buffer, offsetFromNow: step * Double(i))
-                            updateFPS()
-                        }
-                        if !spatialUpscaleEnabled {
-                            // Original frame at the end of the interval
-                            overlay.enqueueBuffer(frame.pixelBuffer, offsetFromNow: step * Double(outputs.count))
-                            updateFPS()
-                        }
-
-                        await stepDownIfTooSlow(processingTime: processingTime, from: processingResolution)
-                    } else if await interpolator?.modelFailed ?? false {
-                        await advanceInterpolationFallback()
-                        overlay.displayBufferImmediate(frame.pixelBuffer)
-                        updateFPS()
-                    } else {
-                        passthroughFrameCount += 1
-                        appState.processingStatus = spatialUpscaleEnabled
-                            ? "Loading model + 2x upscale (\(processingResolution.rawValue))..."
-                            : "Loading model (\(processingResolution.rawValue))..."
-                        overlay.displayBufferImmediate(frame.pixelBuffer)
+                    for (i, buffer) in outputs.enumerated() {
+                        overlay.enqueueBuffer(buffer, offsetFromNow: offsets[i])
                         updateFPS()
                     }
-                    return
+                    if !spatialUpscaleEnabled {
+                        // Original frame at the end of the interval
+                        overlay.enqueueBuffer(frame.pixelBuffer, offsetFromNow: offsets[outputs.count])
+                        updateFPS()
+                    }
+
+                    await stepDownIfTooSlow(processingTime: processingTime, from: processingResolution, session: session)
+                } else if didModelFail {
+                    await advanceInterpolationFallback(session: session)
+                    guard isRunning(session) else { return }
+                    overlay.displayBufferImmediate(frame.pixelBuffer)
+                    updateFPS()
+                } else {
+                    passthroughFrameCount += 1
+                    appState.processingStatus = spatialUpscaleEnabled
+                        ? "Loading model + 2x upscale (\(processingResolution.rawValue))..."
+                        : "Loading model (\(processingResolution.rawValue))..."
+                    overlay.displayBufferImmediate(frame.pixelBuffer)
+                    updateFPS()
                 }
+                return
             } catch {
-                guard !Task.isCancelled, appState.isCapturing else { return }
+                guard isRunning(session) else { return }
                 print("   Frame interpolation failed: \(error.localizedDescription)")
-                await advanceInterpolationFallback()
+                await advanceInterpolationFallback(session: session)
+                guard isRunning(session) else { return }
                 overlay.displayBufferImmediate(frame.pixelBuffer)
                 updateFPS()
                 return
@@ -402,7 +544,7 @@ class AppCoordinator {
         }
     }
 
-    private func advanceInterpolationFallback() async {
+    private func advanceInterpolationFallback(session: any CaptureManaging) async {
         let current = InterpolationFallback(
             resolution: activeProcessingResolution ?? upscaleSettings.processingResolution,
             spatialUpscaleEnabled: activeSpatialUpscaleEnabled ?? upscaleSettings.spatialUpscaleEnabled
@@ -411,9 +553,8 @@ class AppCoordinator {
         let requested = upscaleSettings.processingResolution
         let plainResolution = requested.dimensions.width < recommended.dimensions.width ? requested : recommended
         let next = current.next(plainResolution: plainResolution)
-        await interpolator?.stop()
-        interpolator = nil
-        guard !Task.isCancelled, appState.isCapturing else { return }
+        await discardInterpolator()
+        guard isRunning(session) else { return }
         if let next {
             activeProcessingResolution = next.resolution
             activeSpatialUpscaleEnabled = next.spatialUpscaleEnabled
@@ -429,7 +570,11 @@ class AppCoordinator {
 
     /// Lowers the processing resolution for this session when interpolation cannot keep up with
     /// the capture rate. The resolution chosen in Preferences is left untouched.
-    private func stepDownIfTooSlow(processingTime: Duration, from current: ProcessingResolution) async {
+    private func stepDownIfTooSlow(
+        processingTime: Duration,
+        from current: ProcessingResolution,
+        session: any CaptureManaging
+    ) async {
         guard upscaleSettings.autoStepDownEnabled else { return }
 
         // In auto capture mode the stream samples at a high ceiling, so judge against the detected
@@ -448,9 +593,8 @@ class AppCoordinator {
             frameInterval: 1.0 / Double(max(1, targetFrameRate))
         ), let lower = current.lowerResolution else { return }
 
-        await interpolator?.stop()
-        interpolator = nil
-        guard !Task.isCancelled, appState.isCapturing else { return }
+        await discardInterpolator()
+        guard isRunning(session) else { return }
 
         activeProcessingResolution = lower
         passthroughFrameCount = 0
@@ -459,6 +603,13 @@ class AppCoordinator {
             format: "   🔽 %@ takes %.0f ms per frame, too slow for %d FPS capture — stepping down to %@",
             current.rawValue, median * 1000, targetFrameRate, lower.rawValue
         ))
+    }
+
+    /// Detaches the interpolator before awaiting its teardown, so the `await` cannot clear a newer one.
+    private func discardInterpolator() async {
+        let current = interpolator
+        interpolator = nil
+        await current?.stop()
     }
 
     private func resetRuntimeFallbacks() {
@@ -493,7 +644,7 @@ class AppCoordinator {
 
     func presentPicker() {
         guard PermissionManager.shared.isScreenRecordingAvailable else {
-            appState.setError(PermissionManager.screenRecordingUnavailableMessage)
+            reportError(PermissionManager.screenRecordingUnavailableMessage)
             return
         }
         ensureContentPicker()
@@ -509,15 +660,20 @@ class AppCoordinator {
             }
         }
         picker.onStartFailed = { [weak self] message in
-            self?.appState.setError("Content picker failed: \(message)")
+            self?.reportError("Content picker failed: \(message)")
         }
         contentPicker = picker
     }
 
-    private func handlePickedFilter(_ filter: SCContentFilter) async {
+    /// Starts capturing newly picked content, replacing any current capture. A full restart is needed
+    /// even mid-capture: picked content uses the standalone window and has its own padding ratio.
+    func handlePickedFilter(_ filter: SCContentFilter) async {
         pickedFilter = filter
-        if appState.isCapturing {
-            await captureManager?.updateContentFilter(filter)
+        if appState.isStarting || appState.isStopping {
+            pendingPickedFilter = filter
+        } else if appState.isCapturing {
+            pendingPickedFilter = filter
+            await stopCapture()  // Starts the pending pick once teardown finishes.
         } else {
             await beginCapture(filter: filter)
         }
@@ -539,7 +695,7 @@ class AppCoordinator {
         frameRateEstimator.reset(initialFrameRate: effectiveCaptureFrameRate)
     }
 
-    private func updateAutoFrameRateIfNeeded(for frame: CapturedFrame) async {
+    private func updateAutoFrameRateIfNeeded(for frame: CapturedFrame, session: any CaptureManaging) async {
         guard captureSettings.autoFrameRateEnabled else { return }
 
         guard let recommendedFrameRate = frameRateEstimator.observe(
@@ -552,14 +708,14 @@ class AppCoordinator {
         guard recommendedFrameRate != effectiveCaptureFrameRate else { return }
 
         do {
-            guard let captureManager else { return }
-            try await captureManager.updateFrameRate(recommendedFrameRate)
-            guard !Task.isCancelled, appState.isCapturing else { return }
+            try await session.updateFrameRate(recommendedFrameRate)
+            guard isRunning(session) else { return }
             effectiveCaptureFrameRate = recommendedFrameRate
             videoToolboxUpscaler?.updateSourceFrameRate(recommendedFrameRate)
             appState.processingStatus = "Auto capture FPS: \(recommendedFrameRate)"
             print("   🎚️ Auto capture FPS adjusted to \(recommendedFrameRate)")
         } catch {
+            guard isRunning(session) else { return }
             resetAutoFrameRateEstimator()
             appState.processingStatus = "Auto capture FPS update failed"
             print("   ⚠️ Auto capture FPS update failed: \(error.localizedDescription)")
