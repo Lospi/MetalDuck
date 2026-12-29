@@ -17,6 +17,14 @@ class OverlayManager {
     private var displayView: NSView?
     private var trackingTimer: Timer?
     private var trackedWindowID: CGWindowID?
+    /// False while the captured content is hidden or minimized; the window stays hidden meanwhile.
+    private var isContentActive = true
+    private let windowFrameProvider: (CGWindowID) -> NSRect?
+    private let displayWindowDelegate = DisplayWindowDelegate()
+
+    /// Called when the user closes the standalone window. Not called by `close()`.
+    var onDisplayWindowClosed: (() -> Void)?
+
     /// Content width / buffer width ratio — used to expand layer so black padding is clipped
     private var contentWidthRatio: CGFloat = 1.0
 
@@ -48,13 +56,30 @@ class OverlayManager {
         }
     }
 
+    /// `windowFrameProvider` looks up the tracked window's frame; tests replace it.
+    init(windowFrameProvider: @escaping (CGWindowID) -> NSRect? = { OverlayManager.windowFrame(for: $0) }) {
+        self.windowFrameProvider = windowFrameProvider
+        displayWindowDelegate.onWillClose = { [weak self] window in
+            self?.displayWindowWillClose(window)
+        }
+        displayWindowDelegate.onDidResize = { [weak self] window in
+            self?.displayWindowDidResize(window)
+        }
+    }
+
+    // MARK: - Inspection
+
+    var hasDisplayWindow: Bool { displayWindow != nil }
+    var isDisplayWindowVisible: Bool { displayWindow?.isVisible ?? false }
+    var testingDisplayWindow: NSWindow? { displayWindow }
+
     // MARK: - Overlay Mode (tracks a target window)
 
     func createOverlayOnWindow(windowID: CGWindowID) {
         close()
         trackedWindowID = windowID
 
-        guard let frame = Self.windowFrame(for: windowID) else {
+        guard let frame = windowFrameProvider(windowID) else {
             print("   ❌ Could not find window \(windowID) to overlay")
             return
         }
@@ -66,6 +91,7 @@ class OverlayManager {
             defer: false
         )
 
+        window.isReleasedWhenClosed = false
         window.level = .floating
         window.backgroundColor = .clear
         window.isOpaque = false
@@ -98,6 +124,9 @@ class OverlayManager {
             defer: false
         )
 
+        // ARC owns the window; AppKit's extra release on close would over-release it.
+        window.isReleasedWhenClosed = false
+        window.delegate = displayWindowDelegate
         window.title = "MetalDuck"
         window.backgroundColor = .black
         window.isOpaque = true
@@ -159,6 +188,48 @@ class OverlayManager {
     func hide() {
         stopTrackingWindow()
         displayWindow?.orderOut(nil)
+    }
+
+    /// Hides the display while the captured content is off screen and restores it afterwards.
+    /// The renderer is kept, so frames continue where they left off.
+    func setContentActive(_ isActive: Bool) {
+        isContentActive = isActive
+        guard let displayWindow else { return }
+
+        if !isActive {
+            displayWindow.orderOut(nil)
+        } else if trackedWindowID != nil {
+            updateOverlayPosition()
+        } else {
+            showDisplayWindowIfHidden()
+        }
+    }
+
+    /// Leaves an already visible window where it is, so repeated calls never raise it, and leaves
+    /// a window the user minimized in the Dock.
+    private func showDisplayWindowIfHidden() {
+        guard let displayWindow, !displayWindow.isVisible, !displayWindow.isMiniaturized else { return }
+        displayWindow.orderFront(nil)
+    }
+
+    // MARK: - Standalone Window Events
+
+    private func displayWindowWillClose(_ window: NSWindow) {
+        guard window === displayWindow else { return }
+        window.delegate = nil
+        // Drop the closed window now so nothing can bring it back before `close()` runs.
+        displayWindow = nil
+        onDisplayWindowClosed?()
+    }
+
+    private func displayWindowDidResize(_ window: NSWindow) {
+        guard window === displayWindow else { return }
+        // The window has already resized its content view; only the video layer needs to follow,
+        // without the implicit animation that would make it lag behind the window edge.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        updateSampleBufferLayerFrame()
+        CATransaction.commit()
     }
 
     /// Call once after the first frame to set the content-to-buffer width ratio.
@@ -345,10 +416,12 @@ class OverlayManager {
         sampleBufferRenderer = nil
         debugTextField?.removeFromSuperview()
         debugTextField = nil
+        displayWindow?.delegate = nil
         displayWindow?.orderOut(nil)
         displayWindow = nil
         displayView = nil
         trackedWindowID = nil
+        isContentActive = true
         contentWidthRatio = 1.0
     }
 
@@ -368,15 +441,22 @@ class OverlayManager {
         trackingTimer = nil
     }
 
-    private func updateOverlayPosition() {
-        guard let windowID = trackedWindowID,
-              let frame = Self.windowFrame(for: windowID)
-        else { return }
+    /// Follows the tracked window, hiding the overlay while that window does not exist.
+    func updateOverlayPosition() {
+        guard let windowID = trackedWindowID else { return }
+        guard let frame = windowFrameProvider(windowID) else {
+            displayWindow?.orderOut(nil)
+            return
+        }
 
         if displayWindow?.frame != frame {
             displayWindow?.setFrame(frame, display: false)
             displayView?.frame = NSRect(origin: .zero, size: frame.size)
             updateSampleBufferLayerFrame()
+        }
+
+        if isContentActive {
+            showDisplayWindowIfHidden()
         }
     }
 
@@ -424,5 +504,21 @@ class OverlayManager {
         let appKitY = screenHeight - y - height
 
         return NSRect(x: x, y: appKitY, width: width, height: height)
+    }
+}
+
+/// Forwards the standalone window's delegate callbacks, since `OverlayManager` is not an `NSObject`.
+private final class DisplayWindowDelegate: NSObject, NSWindowDelegate {
+    var onWillClose: ((NSWindow) -> Void)?
+    var onDidResize: ((NSWindow) -> Void)?
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        onWillClose?(window)
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        onDidResize?(window)
     }
 }
