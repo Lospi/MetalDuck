@@ -15,13 +15,23 @@ class MenuBarController: NSObject, NSMenuDelegate, NSMenuItemValidation {
     private var statusItem: NSStatusItem?
     private var startItem: NSMenuItem?
     private var stopItem: NSMenuItem?
+    private var errorItem: NSMenuItem?
+    private var dismissErrorItem: NSMenuItem?
+    private var errorSeparator: NSMenuItem?
     private var preferencesWindow: NSWindow?
     var appState: AppState
     private weak var updaterController: SPUStandardUpdaterController?
+    private let alertPresenter: (String) -> Void
 
-    init(appState: AppState, updaterController: SPUStandardUpdaterController) {
+    /// `alertPresenter` shows an error message to the user; tests replace it to avoid a modal alert.
+    init(
+        appState: AppState,
+        updaterController: SPUStandardUpdaterController?,
+        alertPresenter: ((String) -> Void)? = nil
+    ) {
         self.appState = appState
         self.updaterController = updaterController
+        self.alertPresenter = alertPresenter ?? Self.presentAlert
         super.init()
         setupMenuBar()
     }
@@ -36,6 +46,21 @@ class MenuBarController: NSObject, NSMenuDelegate, NSMenuItemValidation {
 
         let menu = NSMenu()
         menu.delegate = self
+
+        let errorItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        errorItem.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Error")
+        menu.addItem(errorItem)
+
+        let dismissErrorItem = NSMenuItem(title: "Dismiss Error", action: #selector(dismissError), keyEquivalent: "")
+        dismissErrorItem.target = self
+        menu.addItem(dismissErrorItem)
+
+        let errorSeparator = NSMenuItem.separator()
+        menu.addItem(errorSeparator)
+        self.errorItem = errorItem
+        self.dismissErrorItem = dismissErrorItem
+        self.errorSeparator = errorSeparator
+        updateErrorItems()
 
         let startItem = NSMenuItem(title: "Start Capture", action: #selector(startCapture), keyEquivalent: "")
         startItem.target = self
@@ -76,6 +101,49 @@ class MenuBarController: NSObject, NSMenuDelegate, NSMenuItemValidation {
         stopItem?.isHidden = !appState.isCapturing
     }
 
+    /// Shows the current capture error at the top of the menu and in the status item's tooltip.
+    private func updateErrorItems() {
+        let error = appState.captureError
+        errorItem?.title = error.map { "Error: \($0)" } ?? ""
+        for item in [errorItem, dismissErrorItem, errorSeparator] {
+            item?.isHidden = error == nil
+        }
+        statusItem?.button?.toolTip = error ?? "MetalDuck"
+    }
+
+    /// Alerts the user about `message`. The menu shows `appState.captureError`, so set that first.
+    func presentError(_ message: String) {
+        updateErrorItems()
+        alertPresenter(message)
+    }
+
+    /// Syncs the error menu items and status bar tooltip after `appState.captureError` changes.
+    func refreshErrorDisplay() {
+        updateErrorItems()
+    }
+
+    /// Runs the alert from the run loop rather than from the caller. Called directly from a main
+    /// actor task, `runModal()` would block every other main actor task until it is dismissed,
+    /// including the one tearing down the capture.
+    private static func presentAlert(_ message: String) {
+        RunLoop.main.perform {
+            MainActor.assumeIsolated {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "MetalDuck Capture Error"
+                alert.informativeText = message
+                alert.addButton(withTitle: "OK")
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }
+        }
+    }
+
+    @objc private func dismissError() {
+        appState.setError(nil)
+        updateErrorItems()
+    }
+
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem === startItem {
             return PermissionManager.shared.isScreenRecordingAvailable
@@ -84,6 +152,7 @@ class MenuBarController: NSObject, NSMenuDelegate, NSMenuItemValidation {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        updateErrorItems()
         updateCaptureItems()
     }
 
