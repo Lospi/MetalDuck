@@ -281,6 +281,43 @@ struct AppCoordinatorLifecycleTests {
         #expect(!harness.overlay.showDebugOverlay)
     }
 
+    // MARK: - Picked filter overlay target resolution
+
+    @Test("Picked window and application filters resolve to the largest included window", .tags(.capture))
+    func pickedWindowFilterResolvesLargestWindow() {
+        let auxiliary: (windowID: CGWindowID, area: CGFloat) = (2812, 66 * 20)
+        let mainWindow: (windowID: CGWindowID, area: CGFloat) = (2687, 1800 * 1030)
+
+        #expect(AppCoordinator.overlayWindowID(style: .window, windows: [auxiliary, mainWindow]) == 2687)
+        #expect(AppCoordinator.overlayWindowID(style: .application, windows: [auxiliary, mainWindow]) == 2687)
+        #expect(AppCoordinator.overlayWindowID(style: .window, windows: []) == nil)
+    }
+
+    @Test("Picked display filters use standalone window mode instead of overlaying a window", .tags(.capture))
+    func pickedDisplayFilterUsesStandaloneWindow() {
+        let window: (windowID: CGWindowID, area: CGFloat) = (2687, 1800 * 1030)
+
+        #expect(AppCoordinator.overlayWindowID(style: .display, windows: [window]) == nil)
+        #expect(AppCoordinator.overlayWindowID(style: .none, windows: [window]) == nil)
+    }
+
+    @Test("Content ratio updates mid-session when the game changes resolution or aspect ratio", .tags(.capture))
+    func contentRatioUpdatesMidSession() async throws {
+        let harness = try Harness()
+        defer { harness.cleanUp() }
+        harness.coordinator.upscaleSettings.mode = .temporal
+
+        await harness.coordinator.beginCapture(filter: nil)
+        let manager = try #require(harness.managers.first)
+
+        manager.send(try makeFrame(seconds: 1, contentWidth: 48))
+        try await waitUntil { harness.overlay.contentWidthRatios == [0.75] }
+
+        // Simulate a level/resolution change narrowing content width inside the same capture buffer.
+        manager.send(try makeFrame(seconds: 2, contentWidth: 32))
+        try await waitUntil { harness.overlay.contentWidthRatios == [0.75, 0.5] }
+    }
+
     // MARK: - Helpers
 
     private func waitUntil(
@@ -399,7 +436,11 @@ private final class SpyOverlayManager: OverlayManager {
     private(set) var contentWidthRatios: [CGFloat] = []
     private(set) var activityChanges: [Bool] = []
 
-    override func createOverlayOnWindow(windowID: CGWindowID) { displays.append(.overlay(windowID)) }
+    @discardableResult
+    override func createOverlayOnWindow(windowID: CGWindowID) -> Bool {
+        displays.append(.overlay(windowID))
+        return true
+    }
     override func createDisplayWindow(contentSize: CGSize) { displays.append(.standalone) }
     override func setContentWidthRatio(_ ratio: CGFloat) { contentWidthRatios.append(ratio) }
     override func setContentActive(_ isActive: Bool) { activityChanges.append(isActive) }

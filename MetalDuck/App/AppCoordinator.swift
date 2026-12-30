@@ -61,7 +61,8 @@ class AppCoordinator {
     private var sourceFrameCount = 0
     private var currentSourceFPS: Double = 0
     private var lastFrameTimestamp: CMTime?
-    private var didApplyContentWidthRatio = false
+    private var lastContentWidthRatio: CGFloat?
+    private var lastContentHeightRatio: CGFloat?
     private var activeProcessingResolution: ProcessingResolution?
     private var activeSpatialUpscaleEnabled: Bool?
     private var interpolationUnsupported = false
@@ -164,10 +165,17 @@ class AppCoordinator {
         }
 
         clearError()
-        ensureContentPicker()
 
         if let pickedFilter {
-            await beginCapture(filter: pickedFilter)
+            // If the previously picked window no longer exists (e.g., the game was quit),
+            // prompt the picker for a new target instead of failing on a stale filter.
+            if let windowID = Self.overlayWindowID(for: pickedFilter),
+               OverlayManager.windowInfo(for: windowID) == nil {
+                self.pickedFilter = nil
+                presentPicker()
+            } else {
+                await beginCapture(filter: pickedFilter)
+            }
         } else if captureSettings.hasTarget {
             await beginCapture(filter: nil)
         } else {
@@ -214,11 +222,12 @@ class AppCoordinator {
             appState.startCapture()
 
             lastFrameTimestamp = nil
-            didApplyContentWidthRatio = false
+            lastContentWidthRatio = nil
+            lastContentHeightRatio = nil
             interpolator = nil
             resetRuntimeFallbacks()
 
-            createDisplayForCapture(overlay: overlay, usesPickedContent: filter != nil)
+            createDisplayForCapture(overlay: overlay, filter: filter)
             if !isStreamActive {
                 // The content went away while the stream was still starting.
                 handleStreamActivityChange(false)
@@ -337,8 +346,10 @@ class AppCoordinator {
         task?.cancel()
 
         overlayManager?.close()
+        contentPicker?.deactivate()
         lastFrameTimestamp = nil
-        didApplyContentWidthRatio = false
+        lastContentWidthRatio = nil
+        lastContentHeightRatio = nil
         resetRuntimeFallbacks()
         resetAutoFrameRateEstimator()
 
@@ -363,16 +374,23 @@ class AppCoordinator {
         let prevPTS = lastFrameTimestamp
         lastFrameTimestamp = currentPTS
 
-        // On first frame, set content ratio so overlay clips the black padding
-        if !didApplyContentWidthRatio {
-            let bufferWidth = CGFloat(CVPixelBufferGetWidth(frame.pixelBuffer))
-            let contentWidth = frame.contentRect.width * frame.scaleFactor
-            if bufferWidth > 0 && contentWidth > 0 && contentWidth < bufferWidth {
-                let ratio = contentWidth / bufferWidth
-                overlay.setContentWidthRatio(ratio)
-                print("   📐 Content width ratio: \(String(format: "%.3f", ratio)) (\(Int(contentWidth))/\(Int(bufferWidth)) px)")
+        // Keep content-to-buffer ratios updated so resolution or fullscreen switches mid-session
+        // clip black padding cleanly instead of locking to frame 1's geometry.
+        let bufferWidth = CGFloat(CVPixelBufferGetWidth(frame.pixelBuffer))
+        let bufferHeight = CGFloat(CVPixelBufferGetHeight(frame.pixelBuffer))
+        let contentWidth = frame.contentRect.width * frame.scaleFactor
+        let contentHeight = frame.contentRect.height * frame.scaleFactor
+        if bufferWidth > 0 && contentWidth > 0 && bufferHeight > 0 && contentHeight > 0 {
+            let widthRatio = min(1.0, contentWidth / bufferWidth)
+            let heightRatio = min(1.0, contentHeight / bufferHeight)
+            let widthChanged = lastContentWidthRatio.map { abs($0 - widthRatio) > 0.002 } ?? (widthRatio < 1.0)
+            let heightChanged = lastContentHeightRatio.map { abs($0 - heightRatio) > 0.002 } ?? (heightRatio < 1.0)
+            if widthChanged || heightChanged {
+                lastContentWidthRatio = widthRatio
+                lastContentHeightRatio = heightRatio
+                overlay.setContentSizeRatio(width: widthRatio, height: heightRatio)
+                print("   📐 Content ratio: \(String(format: "%.3f", widthRatio))×\(String(format: "%.3f", heightRatio)) (\(Int(contentWidth))×\(Int(contentHeight))/\(Int(bufferWidth))×\(Int(bufferHeight)) px)")
             }
-            didApplyContentWidthRatio = true
         }
 
 
@@ -529,11 +547,40 @@ class AppCoordinator {
         // Default 1920x1080 is reliable. The minor content padding (~3%) is acceptable.
     }
 
-    /// Creates the appropriate display: overlay on target window, or standalone window.
-    private func createDisplayForCapture(overlay: OverlayManager, usesPickedContent: Bool) {
-        // Picked content has no window ID to track, so it always gets the standalone window.
-        if !usesPickedContent, let windowID = captureSettings.targetWindowID {
-            overlay.createOverlayOnWindow(windowID: windowID)
+    /// Resolves the window ID to overlay from a picked filter's style and included windows.
+    /// Returns `nil` for display captures (or when no window is present) so they use a standalone window.
+    nonisolated static func overlayWindowID(
+        style: SCShareableContentStyle,
+        windows: [(windowID: CGWindowID, area: CGFloat)]
+    ) -> CGWindowID? {
+        switch style {
+        case .window, .application:
+            return windows.max(by: { $0.area < $1.area })?.windowID
+        case .display, .none:
+            return nil
+        @unknown default:
+            return nil
+        }
+    }
+
+    static func overlayWindowID(for filter: SCContentFilter) -> CGWindowID? {
+        let windows = filter.includedWindows.map { window in
+            (windowID: window.windowID, area: window.frame.width * window.frame.height)
+        }
+        return overlayWindowID(style: filter.style, windows: windows)
+    }
+
+    /// Creates the appropriate display: floating click-through overlay on the target window,
+    /// or standalone window for display captures / unresolvable windows.
+    private func createDisplayForCapture(overlay: OverlayManager, filter: SCContentFilter?) {
+        let targetWindowID: CGWindowID?
+        if let filter {
+            targetWindowID = Self.overlayWindowID(for: filter)
+        } else {
+            targetWindowID = captureSettings.targetWindowID
+        }
+
+        if let windowID = targetWindowID, overlay.createOverlayOnWindow(windowID: windowID) {
             overlay.show()
             print("   🎯 Overlay mode: tracking window \(windowID)")
         } else {

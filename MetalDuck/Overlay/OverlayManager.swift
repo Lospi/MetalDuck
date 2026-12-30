@@ -12,21 +12,31 @@ import CoreVideo
 import CoreMedia
 import QuartzCore
 
+struct TrackedWindowInfo: Equatable {
+    let frame: NSRect
+    let layer: Int
+    let isOnScreen: Bool
+}
+
 class OverlayManager {
     private var displayWindow: NSWindow?
     private var displayView: NSView?
     private var trackingTimer: Timer?
+    private var workspaceActivationObserver: NSObjectProtocol?
     private var trackedWindowID: CGWindowID?
     /// False while the captured content is hidden or minimized; the window stays hidden meanwhile.
     private var isContentActive = true
-    private let windowFrameProvider: (CGWindowID) -> NSRect?
+    private let windowInfoProvider: (CGWindowID) -> TrackedWindowInfo?
+    private let isOverlayAboveProvider: (CGWindowID, Int, Int) -> Bool
+    private let windowOrderer: (NSWindow, CGWindowID) -> Void
     private let displayWindowDelegate = DisplayWindowDelegate()
 
     /// Called when the user closes the standalone window. Not called by `close()`.
     var onDisplayWindowClosed: (() -> Void)?
 
-    /// Content width / buffer width ratio — used to expand layer so black padding is clipped
+    /// Content / buffer size ratios — used to expand layer so black padding is clipped
     private var contentWidthRatio: CGFloat = 1.0
+    private var contentHeightRatio: CGFloat = 1.0
 
     // AVSampleBufferDisplayLayer for vsync'd, timed frame presentation
     private var sampleBufferLayer: AVSampleBufferDisplayLayer?
@@ -56,15 +66,35 @@ class OverlayManager {
         }
     }
 
-    /// `windowFrameProvider` looks up the tracked window's frame; tests replace it.
-    init(windowFrameProvider: @escaping (CGWindowID) -> NSRect? = { OverlayManager.windowFrame(for: $0) }) {
-        self.windowFrameProvider = windowFrameProvider
+    init(
+        windowInfoProvider: @escaping (CGWindowID) -> TrackedWindowInfo? = { OverlayManager.windowInfo(for: $0) },
+        isOverlayAboveProvider: @escaping (CGWindowID, Int, Int) -> Bool = {
+            OverlayManager.isOverlayDirectlyAbove(windowID: $0, overlayWindowNumber: $1, layer: $2)
+        },
+        windowOrderer: @escaping (NSWindow, CGWindowID) -> Void = { window, targetID in
+            window.order(.above, relativeTo: Int(targetID))
+        }
+    ) {
+        self.windowInfoProvider = windowInfoProvider
+        self.isOverlayAboveProvider = isOverlayAboveProvider
+        self.windowOrderer = windowOrderer
         displayWindowDelegate.onWillClose = { [weak self] window in
             self?.displayWindowWillClose(window)
         }
         displayWindowDelegate.onDidResize = { [weak self] window in
             self?.displayWindowDidResize(window)
         }
+    }
+
+    /// Convenience initializer for tests that only stub the tracked window's frame.
+    convenience init(windowFrameProvider: @escaping (CGWindowID) -> NSRect?) {
+        self.init(
+            windowInfoProvider: { windowID in
+                windowFrameProvider(windowID).map { TrackedWindowInfo(frame: $0, layer: 0, isOnScreen: true) }
+            },
+            isOverlayAboveProvider: { _, _, _ in false },
+            windowOrderer: { window, _ in window.orderFront(nil) }
+        )
     }
 
     // MARK: - Inspection
@@ -75,31 +105,33 @@ class OverlayManager {
 
     // MARK: - Overlay Mode (tracks a target window)
 
-    func createOverlayOnWindow(windowID: CGWindowID) {
+    @discardableResult
+    func createOverlayOnWindow(windowID: CGWindowID) -> Bool {
         close()
         trackedWindowID = windowID
 
-        guard let frame = windowFrameProvider(windowID) else {
+        guard let info = windowInfoProvider(windowID) else {
             print("   ❌ Could not find window \(windowID) to overlay")
-            return
+            trackedWindowID = nil
+            return false
         }
 
         let window = NSWindow(
-            contentRect: frame,
+            contentRect: info.frame,
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
 
         window.isReleasedWhenClosed = false
-        window.level = .floating
+        window.level = NSWindow.Level(rawValue: info.layer)
         window.backgroundColor = .clear
         window.isOpaque = false
         window.hasShadow = false
         window.ignoresMouseEvents = true
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-        let view = NSView(frame: NSRect(origin: .zero, size: frame.size))
+        let view = NSView(frame: NSRect(origin: .zero, size: info.frame.size))
         view.wantsLayer = true
 
         window.contentView = view
@@ -109,6 +141,7 @@ class OverlayManager {
         setupSampleBufferLayer(in: view)
         setupDebugOverlay()
         startTrackingWindow()
+        return true
     }
 
     // MARK: - Standalone Window Mode
@@ -182,7 +215,11 @@ class OverlayManager {
     // MARK: - Display
 
     func show() {
-        displayWindow?.orderFront(nil)
+        if trackedWindowID != nil {
+            updateOverlayPosition()
+        } else {
+            displayWindow?.orderFront(nil)
+        }
     }
 
     func hide() {
@@ -232,11 +269,18 @@ class OverlayManager {
         CATransaction.commit()
     }
 
-    /// Call once after the first frame to set the content-to-buffer width ratio.
+    /// Sets the content-to-buffer width ratio to clip right-edge black padding.
     func setContentWidthRatio(_ ratio: CGFloat) {
         guard ratio > 0, ratio <= 1.0 else { return }
         contentWidthRatio = ratio
         updateSampleBufferLayerFrame()
+    }
+
+    /// Sets both width and height content-to-buffer ratios to clip right/bottom black padding.
+    func setContentSizeRatio(width: CGFloat, height: CGFloat) {
+        guard width > 0, width <= 1.0, height > 0, height <= 1.0 else { return }
+        contentHeightRatio = height
+        setContentWidthRatio(width)
     }
 
     /// Sizes the sample buffer layer so content fills the view and black padding overflows.
@@ -245,13 +289,16 @@ class OverlayManager {
         let viewSize = view.bounds.size
         guard viewSize.width > 0, viewSize.height > 0 else { return }
 
-        if contentWidthRatio < 1.0 {
-            // Expand layer width so content pixels map exactly to the view width
-            let expandedWidth = viewSize.width / contentWidthRatio
-            layer.frame = CGRect(x: 0, y: 0, width: expandedWidth, height: viewSize.height)
-        } else {
-            layer.frame = CGRect(origin: .zero, size: viewSize)
-        }
+        let expandedWidth = contentWidthRatio < 1.0 ? viewSize.width / contentWidthRatio : viewSize.width
+        let expandedHeight = contentHeightRatio < 1.0 ? viewSize.height / contentHeightRatio : viewSize.height
+        // SCStream aligns content to top-left; in bottom-left CALayer coordinates, anchor top edge
+        // at viewSize.height so any bottom padding overflows below y = 0 and is clipped.
+        let originY = viewSize.height - expandedHeight
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.frame = CGRect(x: 0, y: originY, width: expandedWidth, height: expandedHeight)
+        CATransaction.commit()
     }
 
     /// Current time on the display layer's timebase.
@@ -423,6 +470,7 @@ class OverlayManager {
         trackedWindowID = nil
         isContentActive = true
         contentWidthRatio = 1.0
+        contentHeightRatio = 1.0
     }
 
     // MARK: - Window Tracking
@@ -434,29 +482,49 @@ class OverlayManager {
                 self?.updateOverlayPosition()
             }
         }
+        workspaceActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.updateOverlayPosition()
+            }
+        }
     }
 
     private func stopTrackingWindow() {
         trackingTimer?.invalidate()
         trackingTimer = nil
+        if let observer = workspaceActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            workspaceActivationObserver = nil
+        }
     }
 
-    /// Follows the tracked window, hiding the overlay while that window does not exist.
+    /// Follows the tracked window's frame, layer, Space visibility, and relative z-order.
     func updateOverlayPosition() {
-        guard let windowID = trackedWindowID else { return }
-        guard let frame = windowFrameProvider(windowID) else {
-            displayWindow?.orderOut(nil)
+        guard let windowID = trackedWindowID, let displayWindow else { return }
+        guard let info = windowInfoProvider(windowID), info.isOnScreen else {
+            displayWindow.orderOut(nil)
             return
         }
 
-        if displayWindow?.frame != frame {
-            displayWindow?.setFrame(frame, display: false)
-            displayView?.frame = NSRect(origin: .zero, size: frame.size)
+        if displayWindow.frame != info.frame {
+            displayWindow.setFrame(info.frame, display: true)
+            displayView?.frame = NSRect(origin: .zero, size: info.frame.size)
             updateSampleBufferLayerFrame()
         }
 
-        if isContentActive {
-            showDisplayWindowIfHidden()
+        guard isContentActive else { return }
+
+        let targetLevel = NSWindow.Level(rawValue: info.layer)
+        if displayWindow.level != targetLevel {
+            displayWindow.level = targetLevel
+        }
+        if !displayWindow.isVisible
+            || !isOverlayAboveProvider(windowID, displayWindow.windowNumber, info.layer) {
+            windowOrderer(displayWindow, windowID)
         }
     }
 
@@ -489,7 +557,7 @@ class OverlayManager {
         return sampleBuffer
     }
 
-    static func windowFrame(for windowID: CGWindowID) -> NSRect? {
+    static func windowInfo(for windowID: CGWindowID) -> TrackedWindowInfo? {
         guard let windowList = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[CFString: Any]],
               let windowInfo = windowList.first,
               let boundsDict = windowInfo[kCGWindowBounds] as? [String: CGFloat]
@@ -500,10 +568,36 @@ class OverlayManager {
         let width = boundsDict["Width"] ?? 0
         let height = boundsDict["Height"] ?? 0
 
-        let screenHeight = NSScreen.main?.frame.height ?? 0
+        // Quartz window coordinates originate at the primary screen's top-left corner.
+        let screenHeight = NSScreen.screens.first?.frame.height ?? NSScreen.main?.frame.height ?? 0
         let appKitY = screenHeight - y - height
 
-        return NSRect(x: x, y: appKitY, width: width, height: height)
+        let layer = windowInfo[kCGWindowLayer] as? Int ?? 0
+        let isOnScreen = (windowInfo[kCGWindowIsOnscreen] as? Bool) ?? false
+
+        return TrackedWindowInfo(
+            frame: NSRect(x: x, y: appKitY, width: width, height: height),
+            layer: layer,
+            isOnScreen: isOnScreen
+        )
+    }
+
+    static func windowFrame(for windowID: CGWindowID) -> NSRect? {
+        windowInfo(for: windowID)?.frame
+    }
+
+    /// Returns true when `overlayWindowNumber` is already the visible window at `layer` sitting
+    /// immediately above `windowID`, so other apps in front stay on top without spurious reorders.
+    static func isOverlayDirectlyAbove(windowID: CGWindowID, overlayWindowNumber: Int, layer: Int) -> Bool {
+        guard let aboveList = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow], windowID) as? [[CFString: Any]] else {
+            return false
+        }
+        let closestSameLayer = aboveList.last { info in
+            let windowLayer = info[kCGWindowLayer] as? Int
+            let alpha = info[kCGWindowAlpha] as? Double ?? 0
+            return windowLayer == layer && alpha > 0
+        }
+        return (closestSameLayer?[kCGWindowNumber] as? Int) == overlayWindowNumber
     }
 }
 

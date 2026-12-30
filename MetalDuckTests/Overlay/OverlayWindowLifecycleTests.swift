@@ -128,4 +128,68 @@ struct OverlayWindowLifecycleTests {
         #expect(window.isVisible)
         #expect(window.frame == moved)
     }
+
+    @Test("The overlay matches target layer, orders relative to target, and hides when off screen", .tags(.capture))
+    func overlayTracksLayerRelativeOrderAndScreenVisibility() throws {
+        var info: TrackedWindowInfo? = TrackedWindowInfo(
+            frame: NSRect(x: 0, y: 0, width: 1280, height: 720),
+            layer: 0,
+            isOnScreen: true
+        )
+        var alreadyAbove = false
+        var orderedTargets: [CGWindowID] = []
+
+        let overlay = OverlayManager(
+            windowInfoProvider: { _ in info },
+            isOverlayAboveProvider: { _, _, _ in alreadyAbove },
+            windowOrderer: { window, targetID in
+                orderedTargets.append(targetID)
+                window.orderFront(nil)
+            }
+        )
+        defer { overlay.close() }
+
+        #expect(overlay.createOverlayOnWindow(windowID: 2687))
+        overlay.show()
+        let window = try #require(overlay.testingDisplayWindow)
+        #expect(window.level == .normal, "Overlay must match the target window's layer instead of floating above all apps.")
+        #expect(orderedTargets == [2687])
+        #expect(window.isVisible)
+
+        // When another app is focused above both, our overlay is still directly above the target: no reorder.
+        alreadyAbove = true
+        overlay.updateOverlayPosition()
+        #expect(orderedTargets == [2687])
+
+        // When the user clicks the game, it rises above our overlay: reorder immediately above target.
+        alreadyAbove = false
+        overlay.updateOverlayPosition()
+        #expect(orderedTargets == [2687, 2687])
+
+        // When the target moves to another Space or is minimized (isOnScreen == false), hide the overlay.
+        info = TrackedWindowInfo(frame: NSRect(x: 0, y: 0, width: 1280, height: 720), layer: 0, isOnScreen: false)
+        overlay.updateOverlayPosition()
+        #expect(!window.isVisible)
+
+        // Returning to screen restores visibility and follows any new size/layer.
+        info = TrackedWindowInfo(frame: NSRect(x: 0, y: 0, width: 1800, height: 1030), layer: 0, isOnScreen: true)
+        overlay.updateOverlayPosition()
+        #expect(window.isVisible)
+        #expect(window.frame == NSRect(x: 0, y: 0, width: 1800, height: 1030))
+        #expect(orderedTargets == [2687, 2687, 2687])
+    }
+
+    @Test("Content height ratio clips bottom padding cleanly", .tags(.capture))
+    func contentHeightRatioClipsBottomPadding() throws {
+        let overlay = OverlayManager()
+        defer { overlay.close() }
+        overlay.createDisplayWindow(contentSize: CGSize(width: 800, height: 450))
+        overlay.setContentSizeRatio(width: 0.8, height: 0.5)
+
+        let window = try #require(overlay.testingDisplayWindow)
+        let layer = try #require(
+            window.contentView?.layer?.sublayers?.first { $0 is AVSampleBufferDisplayLayer }
+        )
+        #expect(layer.frame == CGRect(x: 0, y: -450, width: 1000, height: 900))
+    }
 }
