@@ -17,10 +17,15 @@ class CaptureSession {
     private var streamDelegate: CaptureStreamDelegate?
     private let settings: CaptureSettings
 
-    private var continuation: AsyncThrowingStream<CapturedFrame, Error>.Continuation?
+    private var handoff: CaptureFrameHandoff<CapturedFrame>?
 
     init(settings: CaptureSettings) {
         self.settings = settings
+    }
+
+    /// Captured frames discarded because the capture loop was behind.
+    var captureDropCount: Int {
+        handoff?.dropCount ?? 0
     }
 
     /// `onActivityChange` is called on a ScreenCaptureKit queue when the captured content goes
@@ -54,12 +59,12 @@ class CaptureSession {
         streamConfig.capturesAudio = false
         self.streamConfig = streamConfig
 
-        let (frameStream, continuation) = AsyncThrowingStream.makeStream(of: CapturedFrame.self)
-        self.continuation = continuation
+        let (frameStream, handoff) = CaptureFrameHandoff<CapturedFrame>.make()
+        self.handoff = handoff
 
-        let delegate = CaptureStreamDelegate(continuation: continuation, onActivityChange: onActivityChange)
+        let delegate = CaptureStreamDelegate(continuation: handoff.continuation, onActivityChange: onActivityChange)
         streamDelegate = delegate
-        streamOutput = StreamOutput(continuation: continuation)
+        streamOutput = StreamOutput(handoff: handoff)
 
         stream = SCStream(filter: contentFilter, configuration: streamConfig, delegate: delegate)
 
@@ -107,8 +112,8 @@ class CaptureSession {
                 print("Error stopping capture: \(error.localizedDescription)")
             }
         }
-        continuation?.finish()
-        continuation = nil
+        handoff?.continuation.finish()
+        handoff = nil
         stream = nil
         streamConfig = nil
         streamOutput = nil
@@ -131,15 +136,15 @@ class CaptureSession {
 }
 
 private class StreamOutput: NSObject, SCStreamOutput {
-    private let continuation: AsyncThrowingStream<CapturedFrame, Error>.Continuation
+    private let handoff: CaptureFrameHandoff<CapturedFrame>
 
-    init(continuation: AsyncThrowingStream<CapturedFrame, Error>.Continuation) {
-        self.continuation = continuation
+    init(handoff: CaptureFrameHandoff<CapturedFrame>) {
+        self.handoff = handoff
     }
 
     nonisolated func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen else { return }
         guard let frame = CapturedFrame.from(sampleBuffer: sampleBuffer) else { return }
-        continuation.yield(frame)
+        handoff.yield(frame)
     }
 }
