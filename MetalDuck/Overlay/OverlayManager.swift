@@ -16,6 +16,7 @@ struct TrackedWindowInfo: Equatable {
     let frame: NSRect
     let layer: Int
     let isOnScreen: Bool
+    var isOverlayAbove = false
 }
 
 class OverlayManager {
@@ -26,8 +27,7 @@ class OverlayManager {
     private var trackedWindowID: CGWindowID?
     /// False while the captured content is hidden or minimized; the window stays hidden meanwhile.
     private var isContentActive = true
-    private let windowInfoProvider: (CGWindowID) -> TrackedWindowInfo?
-    private let isOverlayAboveProvider: (CGWindowID, Int, Int) -> Bool
+    private let windowInfoProvider: (CGWindowID, Int?) -> TrackedWindowInfo?
     private let windowOrderer: (NSWindow, CGWindowID) -> Void
     private let displayWindowDelegate = DisplayWindowDelegate()
 
@@ -67,16 +67,14 @@ class OverlayManager {
     }
 
     init(
-        windowInfoProvider: @escaping (CGWindowID) -> TrackedWindowInfo? = { OverlayManager.windowInfo(for: $0) },
-        isOverlayAboveProvider: @escaping (CGWindowID, Int, Int) -> Bool = {
-            OverlayManager.isOverlayDirectlyAbove(windowID: $0, overlayWindowNumber: $1, layer: $2)
+        windowInfoProvider: @escaping (CGWindowID, Int?) -> TrackedWindowInfo? = {
+            OverlayManager.windowInfo(for: $0, overlayWindowNumber: $1)
         },
         windowOrderer: @escaping (NSWindow, CGWindowID) -> Void = { window, targetID in
             window.order(.above, relativeTo: Int(targetID))
         }
     ) {
         self.windowInfoProvider = windowInfoProvider
-        self.isOverlayAboveProvider = isOverlayAboveProvider
         self.windowOrderer = windowOrderer
         displayWindowDelegate.onWillClose = { [weak self] window in
             self?.displayWindowWillClose(window)
@@ -89,10 +87,9 @@ class OverlayManager {
     /// Convenience initializer for tests that only stub the tracked window's frame.
     convenience init(windowFrameProvider: @escaping (CGWindowID) -> NSRect?) {
         self.init(
-            windowInfoProvider: { windowID in
+            windowInfoProvider: { windowID, _ in
                 windowFrameProvider(windowID).map { TrackedWindowInfo(frame: $0, layer: 0, isOnScreen: true) }
             },
-            isOverlayAboveProvider: { _, _, _ in false },
             windowOrderer: { window, _ in window.orderFront(nil) }
         )
     }
@@ -110,7 +107,7 @@ class OverlayManager {
         close()
         trackedWindowID = windowID
 
-        guard let info = windowInfoProvider(windowID) else {
+        guard let info = windowInfoProvider(windowID, nil) else {
             print("   ❌ Could not find window \(windowID) to overlay")
             trackedWindowID = nil
             return false
@@ -476,12 +473,14 @@ class OverlayManager {
     // MARK: - Window Tracking
 
     private func startTrackingWindow() {
-        // Scheduled on the main run loop, so the callback is already on the main actor.
-        trackingTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+        // Keep following the game while a menu is tracking on the main run loop.
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.updateOverlayPosition()
             }
         }
+        trackingTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
         workspaceActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
@@ -505,8 +504,10 @@ class OverlayManager {
     /// Follows the tracked window's frame, layer, Space visibility, and relative z-order.
     func updateOverlayPosition() {
         guard let windowID = trackedWindowID, let displayWindow else { return }
-        guard let info = windowInfoProvider(windowID), info.isOnScreen else {
-            displayWindow.orderOut(nil)
+        guard isContentActive else { return }
+        let overlayNumber = displayWindow.isVisible ? displayWindow.windowNumber : nil
+        guard let info = windowInfoProvider(windowID, overlayNumber), info.isOnScreen else {
+            if displayWindow.isVisible { displayWindow.orderOut(nil) }
             return
         }
 
@@ -516,14 +517,12 @@ class OverlayManager {
             updateSampleBufferLayerFrame()
         }
 
-        guard isContentActive else { return }
-
         let targetLevel = NSWindow.Level(rawValue: info.layer)
-        if displayWindow.level != targetLevel {
+        let levelChanged = displayWindow.level != targetLevel
+        if levelChanged {
             displayWindow.level = targetLevel
         }
-        if !displayWindow.isVisible
-            || !isOverlayAboveProvider(windowID, displayWindow.windowNumber, info.layer) {
+        if levelChanged || !displayWindow.isVisible || !info.isOverlayAbove {
             windowOrderer(displayWindow, windowID)
         }
     }
@@ -557,9 +556,14 @@ class OverlayManager {
         return sampleBuffer
     }
 
-    static func windowInfo(for windowID: CGWindowID) -> TrackedWindowInfo? {
-        guard let windowList = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[CFString: Any]],
-              let windowInfo = windowList.first,
+    static func windowInfo(for windowID: CGWindowID, overlayWindowNumber: Int? = nil) -> TrackedWindowInfo? {
+        // Get bounds and stacking order from the same WindowServer snapshot. The target
+        // is last in the front-to-back list when requesting it and the windows above it.
+        var options: CGWindowListOption = .optionIncludingWindow
+        if overlayWindowNumber != nil { options.insert(.optionOnScreenAboveWindow) }
+        guard let windowList = CGWindowListCopyWindowInfo(options, windowID) as? [[CFString: Any]],
+              let windowInfo = windowList.last,
+              windowInfo[kCGWindowNumber] as? Int == Int(windowID),
               let boundsDict = windowInfo[kCGWindowBounds] as? [String: CGFloat]
         else { return nil }
 
@@ -578,7 +582,10 @@ class OverlayManager {
         return TrackedWindowInfo(
             frame: NSRect(x: x, y: appKitY, width: width, height: height),
             layer: layer,
-            isOnScreen: isOnScreen
+            isOnScreen: isOnScreen,
+            isOverlayAbove: overlayWindowNumber.map {
+                isOverlayAbove($0, target: windowInfo, windowsAbove: windowList.dropLast())
+            } ?? false
         )
     }
 
@@ -586,18 +593,21 @@ class OverlayManager {
         windowInfo(for: windowID)?.frame
     }
 
-    /// Returns true when `overlayWindowNumber` is already the visible window at `layer` sitting
-    /// immediately above `windowID`, so other apps in front stay on top without spurious reorders.
-    static func isOverlayDirectlyAbove(windowID: CGWindowID, overlayWindowNumber: Int, layer: Int) -> Bool {
-        guard let aboveList = CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow], windowID) as? [[CFString: Any]] else {
+    /// AppKit orders above a window and its children as a group. Reordering cannot
+    /// put the overlay between them. Stop at the first visible window from another app.
+    static func isOverlayAbove(
+        _ overlayNumber: Int, target: [CFString: Any], windowsAbove: ArraySlice<[CFString: Any]>
+    ) -> Bool {
+        let owner = target[kCGWindowOwnerPID] as? Int
+        let layer = target[kCGWindowLayer] as? Int
+        for info in windowsAbove.reversed() {
+            guard info[kCGWindowLayer] as? Int == layer,
+                  (info[kCGWindowAlpha] as? Double ?? 0) > 0 else { continue }
+            if info[kCGWindowNumber] as? Int == overlayNumber { return true }
+            if let owner, info[kCGWindowOwnerPID] as? Int == owner { continue }
             return false
         }
-        let closestSameLayer = aboveList.last { info in
-            let windowLayer = info[kCGWindowLayer] as? Int
-            let alpha = info[kCGWindowAlpha] as? Double ?? 0
-            return windowLayer == layer && alpha > 0
-        }
-        return (closestSameLayer?[kCGWindowNumber] as? Int) == overlayWindowNumber
+        return false
     }
 }
 
