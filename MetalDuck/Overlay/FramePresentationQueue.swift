@@ -11,25 +11,35 @@ final class FramePresentationQueue<Frame> {
         case failed(String)
     }
 
+    /// Frames dropped because the queue was full, over the queue's lifetime. Frames discarded by
+    /// `flush()` or `stop()`, or submitted after a stop, are not counted.
+    private(set) var evictionCount = 0
+
     private var pending: [Frame] = []
     private var worker: Task<Void, Never>?
     private var generation = 0
     private var stopped = false
     private let enqueue: (Frame) async throws -> Result
     private let flushRenderer: () -> Void
+    private let onRecovery: () -> Void
     private let onFailure: (String) -> Void
 
     init(enqueue: @escaping (Frame) async throws -> Result,
          flush: @escaping () -> Void,
+         onRecovery: @escaping () -> Void = {},
          onFailure: @escaping (String) -> Void) {
         self.enqueue = enqueue
         self.flushRenderer = flush
+        self.onRecovery = onRecovery
         self.onFailure = onFailure
     }
 
     func submit(_ frame: Frame) {
         guard !stopped else { return }
-        if pending.count == 4 { pending.removeFirst() }
+        if pending.count == 4 {
+            pending.removeFirst()
+            evictionCount += 1
+        }
         pending.append(frame)
         guard worker == nil else { return }
         worker = Task { await drain() }
@@ -65,7 +75,8 @@ final class FramePresentationQueue<Frame> {
             case .accepted, .cancelled:
                 break
             case .needsFlush:
-                flush() // Discard stale frames; resume with the next captured frame.
+                flush()
+                onRecovery()
             case .failed(let message):
                 stop()
                 onFailure(message)

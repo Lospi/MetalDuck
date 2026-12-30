@@ -8,6 +8,7 @@ struct FramePresentationQueueTests {
         var frames: [Int] = []
         var waiting: CheckedContinuation<FramePresentationQueue<Int>.Result, Never>?
         var flushCount = 0
+        var recoveries = 0
         var failures: [String] = []
 
         func enqueue(_ frame: Int) async -> FramePresentationQueue<Int>.Result {
@@ -24,6 +25,7 @@ struct FramePresentationQueueTests {
         func makeQueue() -> FramePresentationQueue<Int> {
             FramePresentationQueue(enqueue: { await self.enqueue($0) },
                                    flush: { self.flushCount += 1 },
+                                   onRecovery: { self.recoveries += 1 },
                                    onFailure: { self.failures.append($0) })
         }
     }
@@ -50,6 +52,44 @@ struct FramePresentationQueueTests {
             try await waitFor { renderer.frames.last == expected && renderer.waiting != nil }
         }
         #expect(renderer.frames == [0, 7, 8, 9, 10])
+        #expect(queue.evictionCount == 6)
+    }
+
+    @Test("Only capacity evictions are counted, across flushes")
+    func evictionCount() async throws {
+        let renderer = Renderer()
+        let queue = renderer.makeQueue()
+        defer { queue.stop(); renderer.complete() }
+        queue.submit(0)
+        try await waitFor { renderer.waiting != nil }
+        for frame in 1...4 { queue.submit(frame) }
+        #expect(queue.evictionCount == 0)
+        queue.submit(5)
+        #expect(queue.evictionCount == 1)
+
+        queue.flush()
+        #expect(queue.evictionCount == 1)
+        for frame in 6...9 { queue.submit(frame) }
+        #expect(queue.evictionCount == 1)
+        queue.submit(10)
+        #expect(queue.evictionCount == 2)
+
+        queue.stop()
+        for frame in 11...20 { queue.submit(frame) }
+        #expect(queue.evictionCount == 2)
+    }
+
+    @Test("Frames discarded by a required flush are not evictions")
+    func requiredFlushIsNotAnEviction() async throws {
+        let renderer = Renderer()
+        let queue = renderer.makeQueue()
+        defer { queue.stop(); renderer.complete() }
+        queue.submit(0)
+        try await waitFor { renderer.waiting != nil }
+        for frame in 1...4 { queue.submit(frame) }
+        renderer.complete(.needsFlush)
+        try await waitFor { renderer.flushCount == 1 }
+        #expect(queue.evictionCount == 0)
     }
 
     @Test("Flush discards old frames and ignores stale completion errors")
@@ -66,6 +106,7 @@ struct FramePresentationQueueTests {
         try await waitFor { renderer.frames == [1, 3] && renderer.waiting != nil }
         #expect(renderer.failures.isEmpty)
         #expect(renderer.flushCount == 1)
+        #expect(renderer.recoveries == 0)
     }
 
     @Test("Required flush recovers on fresh input without retrying stale frames")
@@ -78,6 +119,7 @@ struct FramePresentationQueueTests {
         queue.submit(2)
         renderer.complete(.needsFlush)
         try await waitFor { renderer.flushCount == 1 }
+        #expect(renderer.recoveries == 1)
         queue.submit(3)
         try await waitFor { renderer.frames == [1, 3] && renderer.waiting != nil }
     }

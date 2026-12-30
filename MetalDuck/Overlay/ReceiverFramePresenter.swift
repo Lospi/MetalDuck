@@ -8,7 +8,9 @@ final class ReceiverFramePresenter {
     private let receiver: AVSampleBufferVideoRenderer.Receiver
     private let queue: FramePresentationQueue<CMReadySampleBuffer<CMSampleBuffer.DynamicContent>>
 
-    init(renderer: AVSampleBufferVideoRenderer, onFailure: @escaping (String) -> Void) {
+    init(renderer: AVSampleBufferVideoRenderer,
+         onRecovery: @escaping () -> Void = {},
+         onFailure: @escaping (String) -> Void) {
         let synchronizer = AVSampleBufferRenderSynchronizer()
         let receiver = synchronizer.sampleBufferReceiver(adding: renderer)
         self.synchronizer = synchronizer
@@ -26,13 +28,16 @@ final class ReceiverFramePresenter {
             @unknown default:
                 return .failed("Unknown video receiver result")
             }
-        }, flush: { receiver.flush() }, onFailure: onFailure)
+        }, flush: { receiver.flush() }, onRecovery: onRecovery, onFailure: onFailure)
         // Live video must not wait for a playback pre-roll buffer.
         synchronizer.delaysRateChangeUntilHasSufficientMediaData = false
         synchronizer.setRate(1, time: .zero)
     }
 
     var currentTime: CMTime { synchronizer.currentTime() }
+
+    /// Frames dropped under backpressure since this presenter was created.
+    var evictionCount: Int { queue.evictionCount }
 
     func enqueue(_ sample: sending CMSampleBuffer) {
         // OverlayManager creates a ready image sample and relinquishes it here.
