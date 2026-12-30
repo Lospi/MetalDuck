@@ -43,6 +43,16 @@ class OverlayManager {
     private var sampleBufferRenderer: AVSampleBufferVideoRenderer?
     private var receiverPresenter: AnyObject?
     private var presentationError: String?
+    private var pacing = FramePacing()
+    private(set) var processingDropCount = 0
+    private var rejectedCount = 0
+
+    var presentationDropCount: Int {
+        if #available(macOS 27.0, *), let presenter = receiverPresenter as? ReceiverFramePresenter {
+            return rejectedCount + presenter.evictionCount
+        }
+        return rejectedCount
+    }
 
     // Debug HUD
     private var debugTextField: NSTextField?
@@ -185,7 +195,10 @@ class OverlayManager {
         layer.frame = view.bounds
 
         if #available(macOS 27.0, *) {
-            receiverPresenter = ReceiverFramePresenter(renderer: layer.sampleBufferRenderer) { [weak self] message in
+            receiverPresenter = ReceiverFramePresenter(
+                renderer: layer.sampleBufferRenderer,
+                onRecovery: { [weak self] in self?.pacing = FramePacing() }
+            ) { [weak self] message in
                 self?.presentationError = "Display failed: \(message). Restart capture."
                 print("Video receiver failed: \(message)")
             }
@@ -231,6 +244,7 @@ class OverlayManager {
         guard let displayWindow else { return }
 
         if !isActive {
+            resetPresentation()
             displayWindow.orderOut(nil)
         } else if trackedWindowID != nil {
             updateOverlayPosition()
@@ -309,37 +323,58 @@ class OverlayManager {
         return CMTimebaseGetTime(timebase)
     }
 
-    /// Enqueue a CVPixelBuffer for timed presentation.
-    /// `offset` is seconds from now when this frame should be displayed.
-    func enqueueBuffer(_ pixelBuffer: CVPixelBuffer, offsetFromNow: Double) {
-        guard let renderer = sampleBufferRenderer else { return }
-        let pts = CMTimeAdd(currentTimebaseTime, CMTime(seconds: offsetFromNow, preferredTimescale: 600))
-        guard let sampleBuffer = Self.createSampleBuffer(from: pixelBuffer, timestamp: pts) else { return }
+    /// Submit one input's outputs together so they share a single clock reading.
+    func enqueueBatch(_ buffers: [CVPixelBuffer], sourcePTS: CMTime, fps: Int) -> Int {
+        guard isContentActive, sampleBufferRenderer != nil else { return 0 }
+        let batch = pacing.schedule(
+            now: currentTimebaseTime.seconds, sourcePTS: sourcePTS, fps: fps, count: buffers.count
+        )
+        if batch.requiresFlush { flushRenderer() }
+        let kept = buffers.suffix(batch.timestamps.count)
+        processingDropCount += buffers.count - kept.count
+        var submitted = 0
+        for (buffer, timestamp) in zip(kept, batch.timestamps) {
+            if enqueueBuffer(buffer, timestamp: timestamp) { submitted += 1 }
+        }
+        return submitted
+    }
 
+    private func enqueueBuffer(_ pixelBuffer: CVPixelBuffer, timestamp: CMTime) -> Bool {
+        guard let renderer = sampleBufferRenderer,
+              let sampleBuffer = Self.createSampleBuffer(from: pixelBuffer, timestamp: timestamp)
+        else {
+            rejectedCount += 1
+            return false
+        }
         if #available(macOS 27.0, *), let presenter = receiverPresenter as? ReceiverFramePresenter {
             presenter.enqueue(sampleBuffer)
         } else if renderer.isReadyForMoreMediaData {
             renderer.enqueue(sampleBuffer)
+        } else {
+            rejectedCount += 1
+            return false
         }
+        return true
     }
 
-    /// Flush pending frames and enqueue immediately (for passthrough / non-timed display).
-    func displayBufferImmediate(_ pixelBuffer: CVPixelBuffer) {
-        guard let renderer = sampleBufferRenderer else { return }
+    private func flushRenderer() {
         if #available(macOS 27.0, *), let presenter = receiverPresenter as? ReceiverFramePresenter {
             presenter.flush()
         } else {
-            renderer.flush()
+            sampleBufferRenderer?.flush()
         }
+    }
 
-        let pts = currentTimebaseTime
-        guard let sampleBuffer = Self.createSampleBuffer(from: pixelBuffer, timestamp: pts) else { return }
+    func resetPresentation() {
+        pacing = FramePacing()
+        flushRenderer()
+    }
 
-        if #available(macOS 27.0, *), let presenter = receiverPresenter as? ReceiverFramePresenter {
-            presenter.enqueue(sampleBuffer)
-        } else if renderer.isReadyForMoreMediaData {
-            renderer.enqueue(sampleBuffer)
-        }
+    @discardableResult
+    func displayBufferImmediate(_ pixelBuffer: CVPixelBuffer) -> Bool {
+        guard isContentActive, sampleBufferRenderer != nil else { return false }
+        resetPresentation()
+        return enqueueBuffer(pixelBuffer, timestamp: currentTimebaseTime)
     }
 
     // MARK: - Debug HUD
@@ -347,6 +382,7 @@ class OverlayManager {
     func updateDebugInfo(
         fps: Double,
         sourceFPS: Double,
+        captureDrops: Int,
         effectiveCaptureFPS: Int,
         autoCaptureFPS: Bool,
         estimatedGameFPS: Int?,
@@ -367,7 +403,7 @@ class OverlayManager {
 
         var lines = [
             captureLine,
-            String(format: " Delivered: %.0f → Display: %.0f FPS ", sourceFPS, fps),
+            String(format: " Input: %.0f → Submitted: %.0f FPS ", sourceFPS, fps),
             " \(presentationError ?? status) ",
             " Capture: \(Int(captureRes.width))x\(Int(captureRes.height)) ",
         ]
@@ -375,6 +411,7 @@ class OverlayManager {
             lines.append(" Process: \(Int(proc.width))x\(Int(proc.height)) ")
         }
         lines.append(" \(mode) ")
+        lines.append(" Drops · Capture \(captureDrops) · Processing \(processingDropCount) · Queue \(presentationDropCount) ")
         lastDebugLines = lines
         lastDebugIsError = presentationError != nil || status.contains("unsupported")
         renderDebugHUD()
@@ -443,6 +480,9 @@ class OverlayManager {
 
     func close() {
         stopTrackingWindow()
+        pacing = FramePacing()
+        processingDropCount = 0
+        rejectedCount = 0
         if #available(macOS 27.0, *), let presenter = receiverPresenter as? ReceiverFramePresenter {
             presenter.stop()
         } else {

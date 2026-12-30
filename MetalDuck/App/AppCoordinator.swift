@@ -47,6 +47,8 @@ class AppCoordinator {
     private var restartAfterStart = false
     /// False while ScreenCaptureKit reports that the captured content is gone.
     private var isStreamActive = true
+    /// Invalidate a suspended interpolation and seed a fresh pair on resume.
+    private var needsNewPair = false
     private var menuBarController: MenuBarController?
     private var captureTask: Task<Void, Never>?
     private let updaterDelegate = UpdaterDelegate()
@@ -60,7 +62,6 @@ class AppCoordinator {
     private var passthroughFrameCount = 0
     private var sourceFrameCount = 0
     private var currentSourceFPS: Double = 0
-    private var lastFrameTimestamp: CMTime?
     private var lastContentWidthRatio: CGFloat?
     private var lastContentHeightRatio: CGFloat?
     private var activeProcessingResolution: ProcessingResolution?
@@ -207,6 +208,7 @@ class AppCoordinator {
         let manager = captureManagerFactory(activeCaptureSettings)
         captureManager = manager
         isStreamActive = true
+        needsNewPair = false
 
         do {
             let stream = try await manager.startCapture(
@@ -221,7 +223,9 @@ class AppCoordinator {
             clearError()
             appState.startCapture()
 
-            lastFrameTimestamp = nil
+            frameCount = 0
+            sourceFrameCount = 0
+            lastFPSTime = Date()
             lastContentWidthRatio = nil
             lastContentHeightRatio = nil
             interpolator = nil
@@ -295,6 +299,10 @@ class AppCoordinator {
 
     private func handleStreamActivityChange(_ isActive: Bool) {
         isStreamActive = isActive
+        if !isActive {
+            needsNewPair = true
+            throughputMonitor.reset()
+        }
         // While starting there is no display yet; `startSession` applies the state afterwards.
         guard appState.isCapturing else { return }
         overlayManager?.setContentActive(isActive)
@@ -347,7 +355,6 @@ class AppCoordinator {
 
         overlayManager?.close()
         contentPicker?.deactivate()
-        lastFrameTimestamp = nil
         lastContentWidthRatio = nil
         lastContentHeightRatio = nil
         resetRuntimeFallbacks()
@@ -365,14 +372,12 @@ class AppCoordinator {
     }
 
     private func processFrame(_ frame: CapturedFrame, session: any CaptureManaging) async {
-        guard let overlay = overlayManager, isRunning(session) else { return }
+        guard let overlay = overlayManager, isRunning(session), isStreamActive else { return }
         sourceFrameCount += 1
         await updateAutoFrameRateIfNeeded(for: frame, session: session)
-        guard isRunning(session) else { return }
+        guard isRunning(session), isStreamActive else { return }
 
         let currentPTS = frame.presentationTimestamp
-        let prevPTS = lastFrameTimestamp
-        lastFrameTimestamp = currentPTS
 
         // Keep content-to-buffer ratios updated so resolution or fullscreen switches mid-session
         // clip black padding cleanly instead of locking to frame 1's geometry.
@@ -393,14 +398,11 @@ class AppCoordinator {
             }
         }
 
-
-
         // If interpolation is enabled, run through interpolator
         if upscaleSettings.mode == .frameInterpolation || upscaleSettings.frameInterpolationEnabled {
             if interpolationUnsupported {
                 appState.processingStatus = "Interpolation unsupported on this device"
-                overlay.displayBufferImmediate(frame.pixelBuffer)
-                updateFPS()
+                updateFPS(submitted: overlay.displayBufferImmediate(frame.pixelBuffer) ? 1 : 0)
                 return
             }
 
@@ -433,16 +435,26 @@ class AppCoordinator {
                     activeInterpolator = newInterpolator
                     throughputMonitor.reset()
                 }
+                guard isStreamActive else { return }
+                let resetHistory = needsNewPair
+                needsNewPair = false
+                let inputAge = ProcessInfo.processInfo.systemUptime - frame.frameRateTimestamp
                 let processingStart = ContinuousClock.now
-                let outputs = try await activeInterpolator.process(
+                var outputs = try await activeInterpolator.process(
                     currentBuffer: frame.pixelBuffer,
-                    currentTimestamp: currentPTS
+                    currentTimestamp: currentPTS,
+                    resetHistory: resetHistory
                 ).map(\.buffer)
                 let processingTime = ContinuousClock.now - processingStart
                 let isModelReady = await activeInterpolator.modelReady
                 let didModelFail = await activeInterpolator.modelFailed
-                guard isRunning(session) else { return }
+                guard isRunning(session), isStreamActive, !needsNewPair else { return }
 
+                // Seeding a new pair can return the input even with a warm model.
+                if isModelReady, outputs.count == 1, outputs[0] === frame.pixelBuffer {
+                    updateFPS(submitted: overlay.displayBufferImmediate(frame.pixelBuffer) ? 1 : 0)
+                    return
+                }
                 if isModelReady {
                     interpolatedFrameCount += spatialUpscaleEnabled ? max(0, outputs.count - 1) : outputs.count
                     if passthroughFrameCount > 0 {
@@ -453,44 +465,32 @@ class AppCoordinator {
                         }
                         passthroughFrameCount = 0
                     }
-                    let outputFrameCount = max(1, outputs.count)
-                    let totalPerInput = spatialUpscaleEnabled ? outputFrameCount : outputFrameCount + 1
+                    let totalPerInput = spatialUpscaleEnabled ? outputs.count : outputs.count + 1
+                    let note = throughputMonitor.isOverloaded && processingResolution.lowerResolution == nil
+                        ? "At 360p limit, reduce capture FPS or multiplier"
+                        : throughputStepDownNote
                     appState.processingStatus = (spatialUpscaleEnabled
                         ? "Interpolating + 2x Upscale (\(totalPerInput) frames/input)"
                         : "Interpolating (\(totalPerInput) frames/input)")
-                        + (throughputStepDownNote.map { " · \($0)" } ?? "")
+                        + (note.map { " · \($0)" } ?? "")
 
-                    // Evenly spaced offsets for smooth frame pacing
-                    let offsets = FramePacing.presentationOffsets(
-                        previousPTS: prevPTS,
-                        currentPTS: currentPTS,
-                        fallbackFPS: effectiveCaptureFrameRate,
-                        totalFrames: totalPerInput
-                    )
+                    // The spatial processor already supplies the original in its output.
+                    if !spatialUpscaleEnabled { outputs.append(frame.pixelBuffer) }
+                    let submitted = overlay.enqueueBatch(outputs, sourcePTS: currentPTS, fps: effectiveCaptureFrameRate)
+                    updateFPS(submitted: submitted)
 
-                    for (i, buffer) in outputs.enumerated() {
-                        overlay.enqueueBuffer(buffer, offsetFromNow: offsets[i])
-                        updateFPS()
-                    }
-                    if !spatialUpscaleEnabled {
-                        // Original frame at the end of the interval
-                        overlay.enqueueBuffer(frame.pixelBuffer, offsetFromNow: offsets[outputs.count])
-                        updateFPS()
-                    }
-
-                    await stepDownIfTooSlow(processingTime: processingTime, from: processingResolution, session: session)
+                    await stepDownIfTooSlow(processingTime: processingTime, inputAge: inputAge,
+                                            from: processingResolution, session: session)
                 } else if didModelFail {
                     await advanceInterpolationFallback(session: session)
                     guard isRunning(session) else { return }
-                    overlay.displayBufferImmediate(frame.pixelBuffer)
-                    updateFPS()
+                    updateFPS(submitted: overlay.displayBufferImmediate(frame.pixelBuffer) ? 1 : 0)
                 } else {
                     passthroughFrameCount += 1
                     appState.processingStatus = spatialUpscaleEnabled
                         ? "Loading model + 2x upscale (\(processingResolution.rawValue))..."
                         : "Loading model (\(processingResolution.rawValue))..."
-                    overlay.displayBufferImmediate(frame.pixelBuffer)
-                    updateFPS()
+                    updateFPS(submitted: overlay.displayBufferImmediate(frame.pixelBuffer) ? 1 : 0)
                 }
                 return
             } catch {
@@ -498,20 +498,18 @@ class AppCoordinator {
                 print("   Frame interpolation failed: \(error.localizedDescription)")
                 await advanceInterpolationFallback(session: session)
                 guard isRunning(session) else { return }
-                overlay.displayBufferImmediate(frame.pixelBuffer)
-                updateFPS()
+                updateFPS(submitted: overlay.displayBufferImmediate(frame.pixelBuffer) ? 1 : 0)
                 return
             }
         }
 
         // Passthrough path
         appState.processingStatus = "Passthrough (\(upscaleSettings.mode.rawValue))"
-        overlay.displayBufferImmediate(frame.pixelBuffer)
-        updateFPS()
+        updateFPS(submitted: overlay.displayBufferImmediate(frame.pixelBuffer) ? 1 : 0)
     }
 
-    private func updateFPS() {
-        frameCount += 1
+    private func updateFPS(submitted: Int) {
+        frameCount += submitted
         let now = Date()
         let elapsed = now.timeIntervalSince(lastFPSTime)
 
@@ -531,6 +529,7 @@ class AppCoordinator {
             overlayManager?.updateDebugInfo(
                 fps: fps,
                 sourceFPS: currentSourceFPS,
+                captureDrops: captureManager?.captureDropCount ?? 0,
                 effectiveCaptureFPS: effectiveCaptureFrameRate,
                 autoCaptureFPS: captureSettings.autoFrameRateEnabled,
                 estimatedGameFPS: frameRateEstimator.estimatedFrameRate,
@@ -619,6 +618,7 @@ class AppCoordinator {
     /// the capture rate. The resolution chosen in Preferences is left untouched.
     private func stepDownIfTooSlow(
         processingTime: Duration,
+        inputAge: Double,
         from current: ProcessingResolution,
         session: any CaptureManaging
     ) async {
@@ -637,7 +637,8 @@ class AppCoordinator {
         let seconds = Double(processingTime.components.seconds) + Double(processingTime.components.attoseconds) / 1e18
         guard let median = throughputMonitor.observe(
             processingTime: seconds,
-            frameInterval: 1.0 / Double(max(1, targetFrameRate))
+            frameInterval: 1.0 / Double(max(1, targetFrameRate)),
+            inputAge: inputAge
         ), let lower = current.lowerResolution else { return }
 
         await discardInterpolator()
@@ -647,13 +648,15 @@ class AppCoordinator {
         passthroughFrameCount = 0
         throughputStepDownNote = "\(current.rawValue) too slow, using \(lower.rawValue)"
         print(String(
-            format: "   🔽 %@ takes %.0f ms per frame, too slow for %d FPS capture — stepping down to %@",
+            format: "   🔽 %@ falling behind (median %.0f ms at %d FPS), stepping down to %@",
             current.rawValue, median * 1000, targetFrameRate, lower.rawValue
         ))
     }
 
     /// Detaches the interpolator before awaiting its teardown, so the `await` cannot clear a newer one.
     private func discardInterpolator() async {
+        overlayManager?.resetPresentation()
+        throughputMonitor.reset()
         let current = interpolator
         interpolator = nil
         await current?.stop()
@@ -757,6 +760,7 @@ class AppCoordinator {
         do {
             try await session.updateFrameRate(recommendedFrameRate)
             guard isRunning(session) else { return }
+            throughputMonitor.reset()
             effectiveCaptureFrameRate = recommendedFrameRate
             videoToolboxUpscaler?.updateSourceFrameRate(recommendedFrameRate)
             appState.processingStatus = "Auto capture FPS: \(recommendedFrameRate)"
