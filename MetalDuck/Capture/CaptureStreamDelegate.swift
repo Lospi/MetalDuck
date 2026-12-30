@@ -9,18 +9,22 @@ import ScreenCaptureKit
 
 /// Decides how an external `SCStream` stop callback should terminate the frame stream.
 nonisolated enum CaptureStreamStopDisposition: Equatable, Sendable {
-    /// User intentionally stopped sharing (e.g. from the macOS menu bar indicator).
+    /// Expected external stop (user stopped sharing from the menu bar, or the captured game/window closed).
     case quiet
-    /// System stop or unexpected capture error that should be surfaced to the user.
+    /// Unexpected capture error that should be surfaced to the user.
     case failure
 
     static func disposition(for error: Error) -> CaptureStreamStopDisposition {
         let nsError = error as NSError
-        if nsError.domain == SCStreamErrorDomain,
-           nsError.code == SCStreamError.userStopped.rawValue {
+        guard nsError.domain == SCStreamErrorDomain else { return .failure }
+        switch nsError.code {
+        case SCStreamError.userStopped.rawValue,
+             SCStreamError.systemStoppedStream.rawValue,
+             SCStreamError.noCaptureSource.rawValue:
             return .quiet
+        default:
+            return .failure
         }
-        return .failure
     }
 }
 

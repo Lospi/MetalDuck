@@ -17,17 +17,25 @@ final class ContentPickerController: NSObject {
     override init() {
         super.init()
         SCContentSharingPicker.shared.add(self)
-        SCContentSharingPicker.shared.isActive = true
     }
 
     func present() {
+        // Activate only while the picker is presented; leaving `isActive = true` keeps
+        // macOS's video menu bar indicator visible even when MetalDuck is idle.
+        SCContentSharingPicker.shared.isActive = true
         SCContentSharingPicker.shared.present()
+    }
+
+    func deactivate() {
+        SCContentSharingPicker.shared.isActive = false
     }
 }
 
 extension ContentPickerController: SCContentSharingPickerObserver {
     nonisolated func contentSharingPicker(_ picker: SCContentSharingPicker, didCancelFor stream: SCStream?) {
-        // no-op
+        Task { @MainActor [weak self] in
+            self?.deactivate()
+        }
     }
 
     nonisolated func contentSharingPicker(_ picker: SCContentSharingPicker, didUpdateWith filter: SCContentFilter, for stream: SCStream?) {
@@ -35,6 +43,7 @@ extension ContentPickerController: SCContentSharingPickerObserver {
         // so transferring it to the main actor is safe.
         nonisolated(unsafe) let filter = filter
         Task { @MainActor [weak self] in
+            self?.deactivate()
             self?.onFilterSelected?(filter)
         }
     }
@@ -42,6 +51,7 @@ extension ContentPickerController: SCContentSharingPickerObserver {
     nonisolated func contentSharingPickerStartDidFailWithError(_ error: Error) {
         let message = error.localizedDescription
         Task { @MainActor [weak self] in
+            self?.deactivate()
             self?.onStartFailed?(message)
         }
     }

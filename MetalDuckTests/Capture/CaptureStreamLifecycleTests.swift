@@ -14,19 +14,22 @@ struct CaptureStreamLifecycleTests {
         case unexpected
     }
 
-    @Test("SCStreamError.userStopped is classified as a quiet stop", .tags(.capture))
-    func userStoppedIsQuiet() {
-        let error = NSError(domain: SCStreamErrorDomain, code: SCStreamError.userStopped.rawValue)
-        #expect(CaptureStreamStopDisposition.disposition(for: error) == .quiet)
+    @Test("User stops and closed-target system stops are classified as quiet stops", .tags(.capture))
+    func expectedExternalStopsAreQuiet() {
+        let userStopped = NSError(domain: SCStreamErrorDomain, code: SCStreamError.userStopped.rawValue)
+        let systemStopped = NSError(domain: SCStreamErrorDomain, code: SCStreamError.systemStoppedStream.rawValue)
+        let noSource = NSError(domain: SCStreamErrorDomain, code: SCStreamError.noCaptureSource.rawValue)
+
+        #expect(CaptureStreamStopDisposition.disposition(for: userStopped) == .quiet)
+        #expect(CaptureStreamStopDisposition.disposition(for: systemStopped) == .quiet)
+        #expect(CaptureStreamStopDisposition.disposition(for: noSource) == .quiet)
     }
 
-    @Test("System stops and other errors are classified as failures", .tags(.capture))
-    func systemStopAndOtherErrorsAreFailures() {
-        let systemStopped = NSError(domain: SCStreamErrorDomain, code: SCStreamError.systemStoppedStream.rawValue)
+    @Test("Unexpected SCStream and other errors are classified as failures", .tags(.capture))
+    func unexpectedErrorsAreFailures() {
         let internalError = NSError(domain: SCStreamErrorDomain, code: SCStreamError.internalError.rawValue)
         let other = DummyError.unexpected
 
-        #expect(CaptureStreamStopDisposition.disposition(for: systemStopped) == .failure)
         #expect(CaptureStreamStopDisposition.disposition(for: internalError) == .failure)
         #expect(CaptureStreamStopDisposition.disposition(for: other) == .failure)
     }
@@ -47,13 +50,13 @@ struct CaptureStreamLifecycleTests {
         #expect(frameCount == 0)
     }
 
-    @Test("Delegate throws error on system stop and ignores duplicate stop callbacks", .tags(.capture))
-    func delegateThrowsOnSystemStopAndIsIdempotent() async {
+    @Test("Delegate throws error on unexpected stop and ignores duplicate stop callbacks", .tags(.capture))
+    func delegateThrowsOnUnexpectedStopAndIsIdempotent() async {
         let (stream, continuation) = AsyncThrowingStream.makeStream(of: CapturedFrame.self)
         let delegate = CaptureStreamDelegate(continuation: continuation)
 
-        let systemStop = NSError(domain: SCStreamErrorDomain, code: SCStreamError.systemStoppedStream.rawValue)
-        delegate.handleStreamStop(error: systemStop)
+        let internalError = NSError(domain: SCStreamErrorDomain, code: SCStreamError.internalError.rawValue)
+        delegate.handleStreamStop(error: internalError)
         delegate.handleStreamStop(error: NSError(domain: SCStreamErrorDomain, code: SCStreamError.userStopped.rawValue))
         #expect(delegate.didStopExternally)
 
@@ -64,7 +67,7 @@ struct CaptureStreamLifecycleTests {
             caughtError = error as NSError
         }
         #expect(caughtError?.domain == SCStreamErrorDomain)
-        #expect(caughtError?.code == SCStreamError.systemStoppedStream.rawValue)
+        #expect(caughtError?.code == SCStreamError.internalError.rawValue)
     }
 
     @Test("Capture loop stops session quietly when stream ends cleanly", .tags(.capture))
