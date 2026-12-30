@@ -166,7 +166,11 @@ actor RealTimeFrameInterpolation {
 
     // MARK: - Processing
 
-    func process(currentBuffer: CVPixelBuffer, currentTimestamp: CMTime) async throws -> [SendablePixelBuffer] {
+    func process(
+        currentBuffer: CVPixelBuffer,
+        currentTimestamp: CMTime,
+        resetHistory: Bool = false
+    ) async throws -> [SendablePixelBuffer] {
         let passthrough = [SendablePixelBuffer(buffer: currentBuffer)]
         guard sessionStarted, !stopPending, !isProcessing else {
             throw Fault.sessionNotStarted
@@ -183,8 +187,10 @@ actor RealTimeFrameInterpolation {
         // Downscale + verify source buffer
         let compatibleBuffer = prepareSourceBuffer(currentBuffer)
 
-        // Need previous frame for interpolation
-        guard let previous = previousFrame else {
+        // After a pause or timestamp discontinuity, seed a new pair instead of
+        // interpolating a transition from the last scene before the pause.
+        guard !resetHistory, let previous = previousFrame,
+              FramePacing.isContinuous(from: previous.timestamp, to: currentTimestamp) else {
             previousFrame = (buffer: compatibleBuffer, timestamp: currentTimestamp)
             return passthrough
         }

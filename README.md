@@ -7,7 +7,7 @@ A macOS menu-bar app that captures any game window or display via **ScreenCaptur
 - **Frame interpolation** — doubles (or triples/quadruples) the frame rate of any window using Apple's VideoToolbox neural interpolation model, with optional **2× spatial upscale** interpolation mode where supported
 - **Automatic capture FPS** — optionally adapts capture rate to the source window's frame rate instead of a fixed FPS cap
 - **Transparent overlay** — borderless, click-through window rendered with `AVSampleBufferVideoRenderer.Receiver` + `AVSampleBufferRenderSynchronizer` on macOS 27 (and `AVSampleBufferDisplayLayer` + `CMTimebase` on macOS 26) so the game remains fully interactive underneath
-- **Auto-fallback & throughput step-down** — queries OS processing limits on macOS 27, falls back on unsupported resolutions, and automatically steps down processing resolution for the current session if median interpolation time falls behind the capture interval
+- **Auto-fallback & throughput step-down** — queries OS processing limits on macOS 27, falls back on unsupported resolutions, and automatically steps down processing resolution for the current session if processing falls behind capture
 - **Debug HUD & render metrics** — optional on-screen HUD displaying live FPS, processing resolution, and `AVVideoPerformanceMetrics` (dropped frames, deadline delay, optimized compositing %, corrupted frames)
 - **Persistent preferences** — saves capture, interpolation, and HUD settings across launches
 - **Device diagnostics** — built-in diagnostics runner that tests model capabilities on your chip, checks screen recording availability, and generates a markdown report for GitHub issues
@@ -51,7 +51,22 @@ On first launch MetalDuck will request **Screen Recording** permission. Grant it
 | 1080p | 1920 × 1080 | Unsupported (auto-fallback) | Advertised (auto steps down if too slow) |
 | 1440p | 2560 × 1440 | Unsupported (auto-fallback) | Skipped via OS limits |
 
-If the model fails to produce a frame within 5 seconds at the selected resolution — or if sustained median processing time exceeds the interval between captured frames — MetalDuck automatically steps down to the next lower resolution for the session without altering your saved preference.
+If a model fails to load within five seconds, MetalDuck tries a lower resolution. With **Lower Resolution Automatically** enabled, it also checks each 30-frame window after a 10-frame warmup. It lowers resolution for the session if the median processing time exceeds the frame interval, or if it reaches 85% of that interval and at least 24 inputs were already one interval old. Saved preferences stay unchanged. If the HUD reports overload at 360p, try a lower capture rate or multiplier.
+
+### Frame timing and the debug HUD
+
+MetalDuck schedules each interpolation batch on one continuous timeline with a minimum 10 ms lead. This gives the renderer time to accept the first frame. The trade-off is extra presentation latency. When work finishes in a burst, the scheduler allows at most one extra input interval (capped at 33 ms) before skipping older outputs.
+
+**Input** measures frames consumed by the app. **Submitted** measures outputs sent for presentation. The HUD separates losses at each stage.
+
+| Counter | What it counts |
+|---|---|
+| Capture | Complete inputs displaced from the two-frame capture buffer while processing was busy |
+| Processing | Generated outputs skipped to keep the presentation timeline bounded |
+| Queue | Pending output evictions or samples rejected before reaching the renderer |
+| Render | Drops reported by AVFoundation |
+
+A capture drop can affect several generated frames. Read these counters separately. Check visibility when interpreting renderer metrics, since a covered overlay can report zero drops.
 
 ## Architecture
 
@@ -60,7 +75,7 @@ SCStream (+ CaptureStreamDelegate)
   └─ AsyncThrowingStream<CapturedFrame>   (CaptureSession)
        └─ AppCoordinator
             └─ RealTimeFrameInterpolation  (actor, zero-copy output, optional)
-                 └─ OverlayManager.enqueueBuffer()
+                 └─ OverlayManager.enqueueBatch()
                       ├─ macOS 27: AVSampleBufferVideoRenderer.Receiver + RenderSynchronizer
                       └─ macOS 26: AVSampleBufferDisplayLayer + CMTimebase
 ```
@@ -70,10 +85,12 @@ SCStream (+ CaptureStreamDelegate)
 | File | Role |
 |---|---|
 | `App/AppCoordinator.swift` | Central singleton — owns capture, interpolation, overlay, and settings |
+| `Capture/CaptureFrameHandoff.swift` | Bounds waiting input and counts capture buffer drops |
 | `Capture/CaptureSession.swift` | `SCStream` → `AsyncThrowingStream<CapturedFrame>` |
 | `Capture/CaptureStreamDelegate.swift` | Handles external `SCStream` stops and errors cleanly |
 | `Metal/RealTimeFrameInterpolation.swift` | `VTLowLatencyFrameInterpolation` actor (zero-copy destination buffers) |
 | `Metal/VideoProcessingCapabilities.swift` | Live macOS 27 VideoToolbox capability queries |
+| `Models/FramePacing.swift` | Schedules batches on the renderer clock and bounds presentation delay |
 | `Models/InterpolationThroughputMonitor.swift` | Detects slow interpolation windows and triggers session step-down |
 | `Overlay/OverlayManager.swift` | Borderless `NSWindow`, HUD metrics, and macOS 26/27 presentation |
 | `Overlay/ReceiverFramePresenter.swift` | macOS 27 `AVSampleBufferVideoRenderer.Receiver` presenter + bounded queue |

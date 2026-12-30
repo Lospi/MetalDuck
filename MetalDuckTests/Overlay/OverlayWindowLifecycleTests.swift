@@ -136,12 +136,10 @@ struct OverlayWindowLifecycleTests {
             layer: 0,
             isOnScreen: true
         )
-        var alreadyAbove = false
         var orderedTargets: [CGWindowID] = []
 
         let overlay = OverlayManager(
-            windowInfoProvider: { _ in info },
-            isOverlayAboveProvider: { _, _, _ in alreadyAbove },
+            windowInfoProvider: { _, _ in info },
             windowOrderer: { window, targetID in
                 orderedTargets.append(targetID)
                 window.orderFront(nil)
@@ -157,12 +155,12 @@ struct OverlayWindowLifecycleTests {
         #expect(window.isVisible)
 
         // When another app is focused above both, our overlay is still directly above the target: no reorder.
-        alreadyAbove = true
+        info?.isOverlayAbove = true
         overlay.updateOverlayPosition()
         #expect(orderedTargets == [2687])
 
         // When the user clicks the game, it rises above our overlay: reorder immediately above target.
-        alreadyAbove = false
+        info?.isOverlayAbove = false
         overlay.updateOverlayPosition()
         #expect(orderedTargets == [2687, 2687])
 
@@ -177,6 +175,29 @@ struct OverlayWindowLifecycleTests {
         #expect(window.isVisible)
         #expect(window.frame == NSRect(x: 0, y: 0, width: 1800, height: 1030))
         #expect(orderedTargets == [2687, 2687, 2687])
+    }
+
+    @Test("The overlay can sit above the game's child windows but must stay below other apps", .tags(.capture))
+    func overlayWindowOrder() {
+        func window(_ id: Int, owner: Int, layer: Int = 0, alpha: Double = 1) -> [CFString: Any] {
+            [kCGWindowNumber: id, kCGWindowOwnerPID: owner, kCGWindowLayer: layer, kCGWindowAlpha: alpha]
+        }
+        let target = window(1, owner: 10)
+        let child = window(2, owner: 10)
+        let overlay = window(3, owner: 20)
+        let other = window(4, owner: 30)
+        let transparent = window(5, owner: 30, alpha: 0)
+        let floating = window(6, owner: 30, layer: 3)
+
+        func correctlyOrdered(_ windows: [[CFString: Any]]) -> Bool {
+            OverlayManager.isOverlayAbove(3, target: target, windowsAbove: windows[...])
+        }
+        #expect(correctlyOrdered([overlay]))
+        #expect(correctlyOrdered([other, overlay, child]))
+        #expect(correctlyOrdered([overlay, transparent, floating, child]))
+        #expect(correctlyOrdered([overlay, other, child]) == false)
+        #expect(correctlyOrdered([child]) == false)
+        #expect(correctlyOrdered([]) == false)
     }
 
     @Test("Content height ratio clips bottom padding cleanly", .tags(.capture))

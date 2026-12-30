@@ -71,12 +71,15 @@ struct DeviceCapabilityDatabase {
 
     // MARK: - Lookups
 
-    /// Returns the database entry whose chipPattern is contained in or equals the given chip name.
+    /// Preserve the entire model and variant. A base chip and its Pro/Max siblings can differ.
     func entry(for chip: String? = nil) -> DeviceEntry? {
-        let name = chip ?? currentChip
-        // Exact match first, then substring match (handles minor variant suffixes)
-        return entries.first { name == $0.chipPattern }
-            ?? entries.first { name.contains($0.chipPattern) || $0.chipPattern.contains(name) }
+        func normalized(_ name: String) -> String {
+            name.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+        }
+
+        let name = normalized(chip ?? currentChip)
+        guard !name.isEmpty else { return nil }
+        return entries.first { normalized($0.chipPattern) == name }
     }
 
     func frameInterpolationSupport(for resolution: ProcessingResolution, chip: String? = nil) -> ResolutionSupport {

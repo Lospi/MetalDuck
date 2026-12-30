@@ -12,6 +12,9 @@ import ScreenCaptureKit
 
 /// One capture's stream lifecycle, as `AppCoordinator` uses it.
 protocol CaptureManaging: AnyObject, Sendable {
+    /// Captured frames discarded in the current session because the capture loop was behind.
+    /// Zero when no session is active.
+    var captureDropCount: Int { get }
     func startCapture(
         filter: SCContentFilter?,
         onActivityChange: @escaping @Sendable (Bool) -> Void
@@ -19,6 +22,10 @@ protocol CaptureManaging: AnyObject, Sendable {
     func stopCapture() async
     func updateFrameRate(_ frameRate: Int) async throws
     func updateContentFilter(_ filter: SCContentFilter) async
+}
+
+extension CaptureManaging {
+    var captureDropCount: Int { 0 }
 }
 
 class ScreenCaptureManager: CaptureManaging {
@@ -51,6 +58,10 @@ class ScreenCaptureManager: CaptureManaging {
 
     var isCapturing: Bool {
         captureSession != nil
+    }
+
+    var captureDropCount: Int {
+        captureSession?.captureDropCount ?? 0
     }
 
     func stopCapture() async {

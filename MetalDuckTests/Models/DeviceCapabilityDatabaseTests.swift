@@ -46,7 +46,7 @@ struct DeviceCapabilityDatabaseTests {
     }
 
     @Test(
-        "Exact match takes precedence over substring matching for chip families",
+        "Each known chip resolves to its own compatibility data",
         .tags(.upscaling),
         arguments: [
             "Apple M1",
@@ -75,9 +75,24 @@ struct DeviceCapabilityDatabaseTests {
         #expect(database.recommendedFrameInterpolationResolution(chip: chip) == .p720)
     }
 
-    @Test("Unknown chip returns nil entry and .noData support", .tags(.upscaling))
-    func unknownChipReturnsNoData() {
-        let unknownChip = "Intel UHD Graphics 630"
+    @Test("Whitespace and case do not change the chip variant", .tags(.upscaling))
+    func normalizedChipName() {
+        let database = DeviceCapabilityDatabase(
+            bundle: Bundle(for: AppCoordinator.self),
+            currentChip: "  APPLE  m4\tPro\n"
+        )
+        #expect(database.entry()?.chipPattern == "Apple M4 Pro")
+    }
+
+    @Test(
+        "Partial names and unreported variants never inherit another chip's results",
+        .tags(.upscaling),
+        arguments: [
+            "", "  ", "Apple", "Apple M", "Apple M2", "Apple M1 Ultra",
+            "Apple M4 Ultra", "Apple M5 Max", "Apple M10", "Intel UHD Graphics 630"
+        ]
+    )
+    func unknownChipReturnsNoData(unknownChip: String) {
         #expect(database.entry(for: unknownChip) == nil)
         #expect(database.frameInterpolationSupport(for: .p720, chip: unknownChip) == .noData)
         #expect(database.recommendedFrameInterpolationResolution(chip: unknownChip) == nil)
